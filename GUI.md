@@ -249,6 +249,11 @@ this update changed*. That is only true if the update before it is there. If
 you pick a version whose predecessors are missing from the library, the app
 says which ones and how many, and names the one published immediately before.
 
+The missing versions are named, with their dates. **Retired versions are
+marked and listed first**: the Version list hides those unless *Show retired*
+is ticked, so they are the ones that otherwise send you hunting for something
+that is not on screen. WDW has two of them — `136` and `146`.
+
 Nothing is lost either way — no bytes are stored twice, and downloading the
 missing versions later still stores only their own differences — but with gaps
 the folders stop being a history: a version is then the difference from
@@ -271,7 +276,20 @@ tick **Re-check tiles previously found to have no imagery** and download again
 ### Stopping and resuming
 
 **Stop** is safe at any point. It lets in-flight tiles finish, saves state, and
-leaves everything resumable. Press **Download** again with the same settings and
+leaves everything resumable.
+
+A worker only notices a stop between tiles, and the request it is already on
+has to time out first — thirty seconds, with retries behind it. So the button
+becomes **Force stop**: press it again and the requests still in flight are
+abandoned rather than waited out. Nothing already downloaded is lost either
+way; the job stays resumable.
+
+**A version the server no longer serves** stops the job early rather than
+grinding through it. A retired version times out rather than answering "no
+tile here", so the empty-park check never sees it — after ten outright
+failures with nothing downloaded, the job stops and names a URL to try in a
+browser. A server merely asking you to slow down (429, 503) does not count
+towards that: the rate limiter eases off instead. Press **Download** again with the same settings and
 it carries on: tiles already on disk are skipped, and so are tiles the server
 has already said don't exist.
 

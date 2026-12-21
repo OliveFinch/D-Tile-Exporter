@@ -2539,3 +2539,76 @@ def test_a_clean_library_check_says_so(qapp, tmp_path):
     tab._check_files()
     drain(qapp)
     assert "Nothing to tidy" in tab.summary.text(), tab.summary.text()
+
+
+def test_a_retired_version_in_the_gap_says_where_to_find_it(
+    qapp, context, tmp_path, monkeypatch
+):
+    """136 and 146 are retired, so the Version list hides them. Naming one
+    without saying so sends you hunting for something not on screen."""
+    from PySide6.QtWidgets import QMessageBox
+
+    _library(tmp_path)
+    tab = DownloadTab(context)
+    tab.reload_parks()
+    drain(qapp)
+    select(tab.park_combo, "wdw")
+    drain(qapp)
+    _select_format(tab, "library")
+    tab._set_destination(tmp_path)
+    select(tab.version_combo, "147")         # retired hidden, as by default
+    drain(qapp)
+
+    asked = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *args, **kwargs: (asked.append(args[2]), QMessageBox.Cancel)[1],
+    )
+    tab._confirm_no_gap()
+
+    assert asked, "a gap of ninety versions must be raised"
+    assert "146" in asked[0], "the retired one just before 147"
+    assert "· retired" in asked[0], "marked, so it is not hunted for in vain"
+    assert "2 of the missing versions are retired" in asked[0], (
+        "counted across all of them, not just the ten shown")
+    assert "Show retired" in asked[0], "and say how to reach them"
+
+    # Ticking the box rebuilds the list, so the version has to be picked again.
+    asked.clear()
+    tab.inactive_check.setChecked(True)
+    drain(qapp)
+    select(tab.version_combo, "147")
+    tab._confirm_no_gap()
+    assert asked and "Show retired" not in asked[0], (
+        "no need to say it once they are on screen")
+
+
+def test_the_stop_button_escalates_on_a_second_press(qapp, context, tmp_path):
+    """Disabling it after one press left nothing to press while waiting."""
+    tab = DownloadTab(context)
+    calls = []
+    tab._worker = type("W", (), {"stop": lambda self: calls.append(1)})()
+    tab.stop_button.setEnabled(True)         # as a running job leaves it
+
+    tab._stop()
+    assert tab._stopping
+    assert tab.stop_button.text() == "Force stop"
+    assert tab.stop_button.isEnabled(), "there has to be something left to press"
+    assert "Press again" in tab.log.toPlainText()
+
+    tab._stop()
+    assert not tab.stop_button.isEnabled()
+    assert "abandoning" in tab.log.toPlainText()
+    assert len(calls) == 2, "both presses reach the downloader"
+
+
+def test_the_stop_button_resets_for_the_next_job(qapp, context):
+    tab = DownloadTab(context)
+    tab._worker = type("W", (), {"stop": lambda self: None})()
+    tab._stop()
+    assert tab.stop_button.text() == "Force stop"
+
+    tab._worker = None
+    tab._teardown()
+    assert tab.stop_button.text() == "Stop"
+    assert not tab._stopping

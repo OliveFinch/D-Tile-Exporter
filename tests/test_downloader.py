@@ -556,3 +556,83 @@ def test_rate_limiter_rejects_nonsense():
 
     with pytest.raises(ValueError):
         RateLimiter(0)
+
+
+# ---------------------------------------------------------------------------
+# stopping, and stopping now
+# ---------------------------------------------------------------------------
+
+
+def test_a_second_stop_abandons_what_is_in_flight():
+    """One press asks; a request already in flight has to time out first.
+
+    Pressing again has to mean something, or the only way out of a job
+    against a server that never answers is to kill the app.
+    """
+    from tilearc.downloader import DownloadOptions, Downloader
+    from tilearc.plan import JobPlan
+    from tilearc.progress import Progress
+
+    downloader = Downloader.__new__(Downloader)
+    downloader.options = DownloadOptions()
+    downloader.result = type("R", (), {"interrupted": False})()
+    downloader.log = lambda _m: logged.append(_m)
+    logged: list[str] = []
+
+    async def exercise():
+        downloader._stop = asyncio.Event()
+        downloader._hard_stop = asyncio.Event()
+
+        downloader.request_stop("winding down")
+        assert downloader._stop.is_set()
+        assert not downloader._hard_stop.is_set(), "one press is still polite"
+
+        downloader.request_stop()
+        assert downloader._hard_stop.is_set(), "two presses means now"
+        assert any("abandoning" in m for m in logged)
+
+        # And a third changes nothing and says nothing more.
+        before = len(logged)
+        downloader.request_stop()
+        assert len(logged) == before
+
+    asyncio.run(exercise())
+
+
+def test_a_server_that_never_answers_stops_the_job_early(repo, tmp_path):
+    """A retired version times out rather than 404s, so the all-missing
+    check never fires and the streak limit is a very long way off."""
+    import httpx
+
+    def dead(_request):
+        raise httpx.ConnectTimeout("nothing there")
+
+    with pytest.raises(TilearcError) as caught:
+        run_job(
+            make_plan(repo, min_zoom=14, max_zoom=14), dead, tmp_path,
+            options=DownloadOptions(
+                concurrency=2, rps=0, retries=0, backoff_base=0.001,
+                early_failure_limit=4),
+        )
+
+    message = str(caught.value)
+    assert "not one has downloaded" in message
+    assert "retired" in message
+    assert "https://tiles.test/" in message, "name a URL to try in a browser"
+
+
+def test_a_busy_server_is_not_mistaken_for_an_absent_one(repo, tmp_path):
+    """429 means later, not gone. Aborting on push-back would kill a job
+    that should simply slow down."""
+    import httpx
+
+    def busy(_request):
+        return httpx.Response(429, headers={"Retry-After": "0"})
+
+    _dl, result, _w, _s = run_job(
+        make_plan(repo, min_zoom=14, max_zoom=14), busy, tmp_path,
+        options=DownloadOptions(
+            concurrency=2, rps=0, retries=0, backoff_base=0.001,
+            early_failure_limit=4, error_streak_limit=10_000),
+    )
+    assert result.failed > 4, "it kept going rather than calling the park gone"
