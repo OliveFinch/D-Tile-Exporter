@@ -1,0 +1,443 @@
+"""The Preview tab: look at the map you have archived.
+
+An archive you cannot look at is a folder of JPEGs you are taking on trust.
+This draws them back into a map, reading the catalogue rather than the tree,
+so a version shows its whole map and not just the tiles that changed in it --
+which on disk is most of them missing.
+
+Nothing here is loaded in bulk. A zoom level can hold 344,064 tiles, so the
+canvas asks the catalogue only for the rectangle on screen and keeps a small
+cache of decoded images; panning across z20 costs the same as panning across
+z11.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from pathlib import Path
+
+from PySide6.QtCore import QRect, Qt, Signal, Slot
+from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractScrollArea,
+    QCheckBox,
+    QComboBox,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tilearc.library import CATALOGUE_NAME, Catalogue
+from tilearc.versiondate import version_sort_key
+
+from .pickers import choose_directory, dropped_directory
+
+#: Disney's tiles are 256px. The canvas draws them at their own size: this is
+#: an archive viewer, so a tile should look exactly like the file it came from.
+TILE = 256
+
+#: Decoded tiles kept in memory. A 2560x1440 viewport shows about 60, so this
+#: is a few screens' worth of panning before anything is re-read.
+CACHE_TILES = 400
+
+
+class TileCanvas(QAbstractScrollArea):
+    """A pannable grid of archived tiles, drawn straight from disk.
+
+    A scroll area rather than a QGraphicsScene because the scene would want an
+    item per tile, and there can be a third of a million of them. Here the
+    scrollbars describe the extent and `paintEvent` reads only what shows.
+    """
+
+    hovered = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.root: Path | None = None
+        self.park = self.version = self.mode = ""
+        self.zoom = 0
+        self.extent: tuple[int, int, int, int] | None = None
+        self.flip_rows = False
+        self._cache: OrderedDict[tuple[int, int], QPixmap | None] = OrderedDict()
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.viewport().setBackgroundRole(self.backgroundRole())
+
+    # -- what is being shown ------------------------------------------------
+
+    def show_layer(
+        self, root: Path | None, park: str, version: str, mode: str, zoom: int,
+        extent: tuple[int, int, int, int] | None,
+    ) -> None:
+        self.root = root
+        self.park, self.version, self.mode, self.zoom = park, version, mode, zoom
+        self.extent = extent
+        self._cache.clear()
+        self._resize_scrollbars()
+        self.viewport().update()
+
+    def set_flip_rows(self, flip: bool) -> None:
+        """Shanghai counts its rows up from the south (TMS), so its archive
+        draws upside down unless the rows are reversed."""
+        self.flip_rows = flip
+        self._cache.clear()
+        self.viewport().update()
+
+    def _resize_scrollbars(self) -> None:
+        if self.extent is None:
+            self.horizontalScrollBar().setRange(0, 0)
+            self.verticalScrollBar().setRange(0, 0)
+            return
+        min_x, max_x, min_y, max_y = self.extent
+        width = (max_x - min_x + 1) * TILE
+        height = (max_y - min_y + 1) * TILE
+        self.horizontalScrollBar().setRange(0, max(0, width - self.viewport().width()))
+        self.horizontalScrollBar().setPageStep(self.viewport().width())
+        self.verticalScrollBar().setRange(0, max(0, height - self.viewport().height()))
+        self.verticalScrollBar().setPageStep(self.viewport().height())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        super().resizeEvent(event)
+        self._resize_scrollbars()
+
+    # -- reading tiles ------------------------------------------------------
+
+    def _pixmap(self, x: int, y: int, relpath: str) -> QPixmap | None:
+        key = (x, y)
+        hit = self._cache.get(key)
+        if hit is not None or key in self._cache:
+            self._cache.move_to_end(key)
+            return hit
+        pixmap = QPixmap(str(self.root / relpath)) if self.root else QPixmap()
+        value = None if pixmap.isNull() else pixmap
+        self._cache[key] = value
+        while len(self._cache) > CACHE_TILES:
+            self._cache.popitem(last=False)
+        return value
+
+    def visible_tiles(self) -> tuple[int, int, int, int] | None:
+        """The tile rectangle currently on screen, in server coordinates."""
+        if self.extent is None:
+            return None
+        min_x, max_x, min_y, max_y = self.extent
+        left = self.horizontalScrollBar().value()
+        top = self.verticalScrollBar().value()
+        x_from = min_x + left // TILE
+        y_from = min_y + top // TILE
+        x_to = min_x + (left + self.viewport().width()) // TILE
+        y_to = min_y + (top + self.viewport().height()) // TILE
+        rows = (max(min_y, y_from), min(max_y, y_to))
+        if self.flip_rows:
+            # Reading bottom-up: the rows on screen are mirrored in the extent.
+            rows = (max(min_y, min_y + max_y - y_to), min(max_y, min_y + max_y - y_from))
+        return max(min_x, x_from), min(max_x, x_to), rows[0], rows[1]
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        painter = QPainter(self.viewport())
+        painter.fillRect(self.viewport().rect(), self.palette().base())
+        window = self.visible_tiles()
+        if window is None or self.root is None:
+            painter.setPen(QColor("#888888"))
+            painter.drawText(
+                self.viewport().rect(), Qt.AlignCenter,
+                "Choose a library, a park and a version.",
+            )
+            return
+
+        min_x, max_x, min_y, max_y = self.extent
+        left = self.horizontalScrollBar().value()
+        top = self.verticalScrollBar().value()
+        try:
+            catalogue = Catalogue(self.root)
+        except Exception:
+            return
+        try:
+            found = catalogue.tiles_in(
+                self.park, self.version, self.mode, self.zoom, *window
+            )
+        finally:
+            catalogue.close()
+
+        for x, y, relpath in found:
+            pixmap = self._pixmap(x, y, relpath)
+            if pixmap is None:
+                continue
+            row = (min_y + max_y - y) if self.flip_rows else y
+            px = (x - min_x) * TILE - left
+            py = (row - min_y) * TILE - top
+            painter.drawPixmap(QRect(px, py, TILE, TILE), pixmap)
+
+    # -- telling you what you are looking at --------------------------------
+
+    def tile_at(self, px: int, py: int) -> tuple[int, int] | None:
+        if self.extent is None:
+            return None
+        min_x, max_x, min_y, max_y = self.extent
+        x = min_x + (self.horizontalScrollBar().value() + px) // TILE
+        row = min_y + (self.verticalScrollBar().value() + py) // TILE
+        y = (min_y + max_y - row) if self.flip_rows else row
+        if not (min_x <= x <= max_x and min_y <= y <= max_y):
+            return None
+        return x, y
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        position = event.position().toPoint()
+        where = self.tile_at(position.x(), position.y())
+        if where is None or self.root is None:
+            self.hovered.emit("")
+            return
+        x, y = where
+        self.hovered.emit(self.describe(x, y))
+
+    def describe(self, x: int, y: int) -> str:
+        """Where this tile's bytes actually are, which is the useful part."""
+        try:
+            catalogue = Catalogue(self.root)
+        except Exception:
+            return ""
+        try:
+            path = catalogue.resolve(self.park, self.version, self.zoom, x, y, self.mode)
+        finally:
+            catalogue.close()
+        if path is None:
+            return f"{self.zoom}/{x}/{y}  —  not in this version"
+        # relpath is {park}/{storing version}/..., and for most tiles that
+        # version is an older one than the one being viewed.
+        parts = path.relative_to(self.root).parts
+        holder = parts[1] if len(parts) > 1 else self.version
+        suffix = "" if holder == self.version else f"   (stored in version {holder})"
+        return f"{self.zoom}/{x}/{y}{suffix}"
+
+
+class PreviewTab(QWidget):
+    """Pick a park, a version and a zoom, and look at the archive."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.root: Path | None = None
+        self._loading = False
+        self._build()
+        self.setAcceptDrops(True)
+
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+
+        outer.addWidget(
+            QLabel(
+                "The archive drawn as a map. A version shows its whole map, "
+                "not only the tiles that changed in it — on disk most of them "
+                "belong to an earlier version, and the catalogue is what knows "
+                "which."
+            )
+        )
+
+        picker = QHBoxLayout()
+        self.path_label = QLabel("No library chosen")
+        self.path_label.setStyleSheet("color: gray;")
+        picker.addWidget(self.path_label, 1)
+        self.browse = QPushButton("Choose library folder…")
+        self.browse.clicked.connect(self._choose)
+        picker.addWidget(self.browse)
+        outer.addLayout(picker)
+
+        chooser = QHBoxLayout()
+        self.park_combo = QComboBox()
+        self.park_combo.currentIndexChanged.connect(self._park_changed)
+        self.version_combo = QComboBox()
+        self.version_combo.setMinimumWidth(160)
+        self.version_combo.currentIndexChanged.connect(self._version_changed)
+        self.mode_combo = QComboBox()
+        self.mode_combo.currentIndexChanged.connect(self._reload_zooms)
+        self.zoom_combo = QComboBox()
+        self.zoom_combo.currentIndexChanged.connect(self._show)
+        for label, widget in (
+            ("Park", self.park_combo), ("Version", self.version_combo),
+            ("Map", self.mode_combo), ("Zoom", self.zoom_combo),
+        ):
+            chooser.addWidget(QLabel(label))
+            chooser.addWidget(widget)
+        self.flip = QCheckBox("Rows count up from the south (TMS)")
+        self.flip.setToolTip(
+            "Shanghai numbers its tile rows from the bottom, so its archive "
+            "draws upside down until this is ticked."
+        )
+        self.flip.toggled.connect(self._flip_changed)
+        chooser.addWidget(self.flip)
+        chooser.addStretch(1)
+        outer.addLayout(chooser)
+
+        self.canvas = TileCanvas()
+        self.canvas.hovered.connect(self._on_hover)
+        outer.addWidget(self.canvas, 1)
+
+        self.status = QLabel("")
+        self.status.setStyleSheet("font-family: monospace; color: gray;")
+        outer.addWidget(self.status)
+
+    # ------------------------------------------------------------------ use
+
+    @Slot()
+    def _choose(self) -> None:
+        chosen = choose_directory(self, "Library folder", self.root)
+        if chosen:
+            self.set_root(chosen)
+
+    def set_root(self, root: Path) -> None:
+        self.root = Path(root)
+        self.path_label.setText(str(self.root))
+        self.reload()
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        if dropped_directory(event.mimeData()) is not None:
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        folder = dropped_directory(event.mimeData())
+        if folder is None:
+            return
+        self.set_root(folder)
+        event.acceptProposedAction()
+
+    def _catalogue(self) -> Catalogue | None:
+        if self.root is None or not (self.root / CATALOGUE_NAME).is_file():
+            return None
+        try:
+            return Catalogue(self.root)
+        except Exception:
+            return None
+
+    @Slot()
+    def reload(self) -> None:
+        catalogue = self._catalogue()
+        if catalogue is None:
+            self.status.setText(f"No {CATALOGUE_NAME} in this folder.")
+            self.park_combo.clear()
+            self.canvas.show_layer(None, "", "", "", 0, None)
+            return
+        try:
+            parks = catalogue.parks()
+        finally:
+            catalogue.close()
+
+        self._loading = True
+        self.park_combo.clear()
+        self.park_combo.addItems(parks)
+        self._loading = False
+        if parks:
+            self._park_changed()
+        else:
+            self.status.setText("The library holds no tiles yet.")
+
+    @Slot()
+    def _park_changed(self) -> None:
+        if self._loading:
+            return
+        park = self.park_combo.currentText()
+        catalogue = self._catalogue()
+        if catalogue is None or not park:
+            return
+        try:
+            # Oldest first by the date in each version's label, not by when it
+            # was archived: versions can be archived in any order, and two
+            # archived in the same second tie on the recorded time.
+            rows = [(row["version"], row["label"]) for row in catalogue.versions(park)]
+        finally:
+            catalogue.close()
+        rows.sort(key=lambda vl: version_sort_key(*vl))
+        versions = [version for version, _label in rows]
+
+        self._loading = True
+        self.version_combo.clear()
+        self.version_combo.addItems(versions)
+        if versions:
+            self.version_combo.setCurrentIndex(len(versions) - 1)
+        self._loading = False
+        self._version_changed()
+
+    @Slot()
+    def _version_changed(self) -> None:
+        if self._loading:
+            return
+        park, version = self.park_combo.currentText(), self.version_combo.currentText()
+        catalogue = self._catalogue()
+        if catalogue is None or not version:
+            return
+        try:
+            modes = catalogue.modes(park, version)
+        finally:
+            catalogue.close()
+
+        self._loading = True
+        self.mode_combo.clear()
+        for mode in modes:
+            self.mode_combo.addItem(mode or "default", mode)
+        # One nameless mode is every park but Tokyo; no point offering a choice.
+        self.mode_combo.setVisible(len(modes) > 1)
+        self._loading = False
+        self._reload_zooms()
+
+    @Slot()
+    def _reload_zooms(self) -> None:
+        if self._loading:
+            return
+        catalogue = self._catalogue()
+        if catalogue is None:
+            return
+        park = self.park_combo.currentText()
+        version = self.version_combo.currentText()
+        mode = self.mode_combo.currentData() or ""
+        try:
+            zooms = catalogue.zoom_levels(park, version, mode)
+        finally:
+            catalogue.close()
+
+        self._loading = True
+        self.zoom_combo.clear()
+        for z in zooms:
+            self.zoom_combo.addItem(str(z), z)
+        self._loading = False
+        self._show()
+
+    @Slot()
+    def _show(self) -> None:
+        if self._loading:
+            return
+        catalogue = self._catalogue()
+        if catalogue is None:
+            return
+        park = self.park_combo.currentText()
+        version = self.version_combo.currentText()
+        mode = self.mode_combo.currentData() or ""
+        zoom = self.zoom_combo.currentData()
+        if zoom is None:
+            self.canvas.show_layer(None, "", "", "", 0, None)
+            self.status.setText("This version holds no tiles.")
+            return
+        try:
+            extent = catalogue.extent(park, version, mode, zoom)
+            held = len(catalogue.tiles_in(
+                park, version, mode, zoom, -(2**31), 2**31, -(2**31), 2**31))
+        finally:
+            catalogue.close()
+
+        self.canvas.show_layer(self.root, park, version, mode, zoom, extent)
+        if extent is None:
+            self.status.setText(f"z{zoom} holds no tiles in {version}.")
+            return
+        min_x, max_x, min_y, max_y = extent
+        across, down = max_x - min_x + 1, max_y - min_y + 1
+        self.status.setText(
+            f"z{zoom}: {held:,} tiles over {across} x {down}  "
+            f"(x {min_x}-{max_x}, y {min_y}-{max_y})"
+        )
+
+    @Slot(bool)
+    def _flip_changed(self, flip: bool) -> None:
+        self.canvas.set_flip_rows(flip)
+
+    @Slot(str)
+    def _on_hover(self, text: str) -> None:
+        if text:
+            self.status.setText(text)

@@ -27,7 +27,7 @@ from tilearc.config import ParkConfig, VersionEntry
 from tilearc.downloader import CONCURRENCY_WARN_THRESHOLD, DownloadOptions
 from tilearc.errors import QuotaError, TilearcError
 from tilearc.job import JobRequest
-from tilearc.library import archive_version
+from tilearc.library import CATALOGUE_NAME, Catalogue, archive_version
 from tilearc.plan import (
     DEFAULT_BYTES_PER_TILE,
     build_plan,
@@ -272,6 +272,32 @@ class DownloadTab(QWidget):
         )
         dest_layout.addWidget(self.retry_missing)
 
+        self.conditional = QCheckBox(
+            "Trust the server when it says a tile has not changed"
+        )
+        self.conditional.setChecked(True)
+        self.conditional.setToolTip(
+            "Sends the previous version's validator with each request, so a tile\n"
+            "that has not changed comes back empty instead of being downloaded\n"
+            "again.\n\n"
+            "It is the same number of requests either way — only the bytes are\n"
+            "saved — so it speeds a job up only where the connection, not the\n"
+            "rate limit, is what is holding it back. A server that ignores the\n"
+            "question simply sends the tile as before.\n\n"
+            "Every 200th such reply is checked against the real tile."
+        )
+        dest_layout.addWidget(self.conditional)
+
+        self.recheck_unchanged = QCheckBox(
+            "Re-check tiles the server called unchanged"
+        )
+        self.recheck_unchanged.setToolTip(
+            "Drops every tile recorded on the server's word alone and asks for "
+            "it properly.\nThe way back if a server's 'not modified' turns out "
+            "to be wrong. Tiles actually downloaded are kept."
+        )
+        dest_layout.addWidget(self.recheck_unchanged)
+
         self.adaptive = QCheckBox("Slow down automatically if the server pushes back")
         self.adaptive.setChecked(True)
         self.adaptive.setToolTip(
@@ -405,10 +431,13 @@ class DownloadTab(QWidget):
         for box in (self.min_zoom, self.max_zoom):
             box.blockSignals(True)
             box.setRange(park.min_zoom, park.max_zoom)
-        # Deep enough to be useful, shallow enough that nobody starts a 14 GB
-        # job by accident.
+        # The whole server. A shallower default was the cautious choice while
+        # this was a thing you ran once; for archiving a park it is the wrong
+        # one, because the zooms it leaves off are most of the map and nothing
+        # in a finished job says they are missing. The estimate still warns
+        # before a very large run.
         self.min_zoom.setValue(park.min_zoom)
-        self.max_zoom.setValue(min(17, park.max_zoom))
+        self.max_zoom.setValue(park.max_zoom)
         for box in (self.min_zoom, self.max_zoom):
             box.blockSignals(False)
 
@@ -819,6 +848,7 @@ class DownloadTab(QWidget):
             self.retry_missing,
             self.tdr_mode, self.tdr_route, self.tdr_credentials, self.tdr_browse,
             self.browse_button, self.destination_edit, self.concurrency, self.rps,
+            self.conditional, self.recheck_unchanged,
         ):
             widget.setEnabled(not running)
 
@@ -833,6 +863,8 @@ class DownloadTab(QWidget):
         if not self._confirm_rehosted():
             return
         if not self._confirm_coverage_version():
+            return
+        if not self._confirm_no_gap():
             return
 
         try:
@@ -868,6 +900,7 @@ class DownloadTab(QWidget):
                 concurrency=self.concurrency.value(),
                 rps=float(self.rps.value()),
                 adaptive=self.adaptive.isChecked(),
+                conditional=self.conditional.isChecked(),
             ),
             retry_missing=self.retry_missing.isChecked(),
         )
@@ -876,6 +909,12 @@ class DownloadTab(QWidget):
             return
 
         self.log.clear()
+        dropped = self._drop_believed_tiles()
+        if dropped:
+            self._note(
+                f"Dropped {dropped:,} tiles that were recorded on the server's "
+                f"word; they will be asked for properly."
+            )
         self._note(f"Downloading {plan.total_tiles:,} tiles to {self._output_path()}")
         self.progress_bar.setValue(0)
 
@@ -1029,10 +1068,17 @@ class DownloadTab(QWidget):
                 concurrency=self.concurrency.value(),
                 rps=float(self.rps.value()),
                 adaptive=self.adaptive.isChecked(),
+                conditional=self.conditional.isChecked(),
             ),
         )
 
         self.log.clear()
+        dropped = self._drop_believed_tiles()
+        if dropped:
+            self._note(
+                f"Dropped {dropped:,} tiles that were recorded on the server's "
+                f"word; they will be asked for properly."
+            )
         self._note(
             f"Archiving {len(plan.versions)} versions of {plan.park.park_id} as a "
             f"library — {plan.total_requests:,} requests to {self.destination}"
@@ -1074,10 +1120,133 @@ class DownloadTab(QWidget):
                 f"{outcome.result.missing:,} absent from the versions that "
                 f"never had them. Written to {outcome.root}"
             )
+        self._note_unchanged(outcome.result)
         if saved:
             self._note(f"Not storing unchanged tiles twice saved {human_bytes(saved)}.")
         self.library_written.emit(Path(self.destination))
         self._teardown()
+
+    def _drop_believed_tiles(self) -> int:
+        """Forget tiles recorded on the server's word, so they are asked again.
+
+        Only touches rows established by a 304: whatever was genuinely
+        downloaded, and every file on disk, stays exactly as it is.
+        """
+        if not self.recheck_unchanged.isChecked():
+            return 0
+        if self.format_combo.currentData() != "library" or self.destination is None:
+            return 0
+        root = Path(self.destination)
+        if not (root / CATALOGUE_NAME).is_file():
+            return 0
+        try:
+            catalogue = Catalogue(root)
+        except Exception:
+            return 0
+        try:
+            park = self.park.park_id if self.park else None
+            return catalogue.forget_conditional(park)
+        finally:
+            catalogue.close()
+
+    def _note_unchanged(self, result) -> None:
+        """Say whether asking 'still these bytes?' actually bought anything.
+
+        Worth reporting either way: a server that ignores the question leaves
+        this at zero, and without the number there is no way to tell that from
+        the feature not being on.
+        """
+        if not self.conditional.isChecked():
+            return
+        if result.unchanged:
+            self._note(
+                f"{result.unchanged:,} tiles were confirmed unchanged without "
+                f"being downloaded — {human_bytes(result.unchanged_bytes)} not "
+                f"transferred."
+            )
+        else:
+            self._note(
+                "No tile was confirmed unchanged without downloading; this "
+                "server does not answer conditional requests."
+            )
+
+    def _archived_versions(self) -> set[str] | None:
+        """Which versions of this park the chosen library already holds.
+
+        None when there is nothing to compare against: not a library job, or
+        no folder picked yet.
+        """
+        if self.format_combo.currentData() != "library":
+            return None
+        if self.destination is None or self.park is None:
+            return None
+        root = Path(self.destination)
+        if not (root / CATALOGUE_NAME).is_file():
+            return set()  # a library with nothing in it yet
+        try:
+            catalogue = Catalogue(root)
+        except Exception:
+            return None
+        try:
+            return {row["version"] for row in catalogue.versions(self.park.park_id)}
+        finally:
+            catalogue.close()
+
+    def _confirm_no_gap(self) -> bool:
+        """Ask before archiving a version whose predecessors are not here.
+
+        A library stores a tile only where its bytes differ from what it
+        already holds, so a version's folder reads as "what this update
+        changed". That sentence is only true if the update before it is here.
+        Skip the ones in between and the folder still holds no duplicate
+        bytes -- the saving survives -- but it is now the difference from
+        whichever version happens to be present, which is not a thing anyone
+        asked for and not visible once the run has finished.
+        """
+        archived = self._archived_versions()
+        if archived is None or self.plan is None:
+            return True
+
+        code = self.plan.version.code
+        order = [v.code for v in getattr(self, "_all_versions", [])]
+        if code not in order:
+            return True
+        earlier = order[: order.index(code)]
+        missing = [v for v in earlier if v not in archived]
+        if not missing:
+            return True
+
+        labels = {v.code: (v.label or v.code) for v in self._all_versions}
+        previous = earlier[-1]
+        if previous in missing:
+            lead = (
+                f"The version published just before this one — "
+                f"{labels[previous]} ({previous}) — is not in this library."
+            )
+        else:
+            lead = (
+                f"{labels[previous]} ({previous}), the one just before this, is "
+                f"here, but {len(missing)} older one(s) are not."
+            )
+
+        answer = QMessageBox.question(
+            self,
+            "Earlier versions are missing from this library",
+            f"{lead}\n\n"
+            f"{len(missing)} of the {len(earlier)} versions published before "
+            f"{labels.get(code, code)} ({code}) have not been archived here.\n\n"
+            f"A library keeps a tile only where it differs from what it already "
+            f"holds, so a version's folder reads as what that update changed. "
+            f"With the ones in between missing, this version is compared against "
+            f"whatever is here instead — no bytes are stored twice either way, "
+            f"but the folders stop reading as a history.\n\n"
+            f"Downloading the missing versions later still works and still "
+            f"stores only their differences.\n\n"
+            f"Archive {code} now anyway?",
+            QMessageBox.Yes | QMessageBox.Cancel,
+            QMessageBox.Cancel,
+        )
+        return answer == QMessageBox.Yes
 
     def _confirm_coverage_version(self) -> bool:
         """Ask before archiving one version using another version's footprint.
@@ -1210,6 +1379,7 @@ class DownloadTab(QWidget):
                 f"Done. {outcome.downloaded:,} tiles, "
                 f"{outcome.missing:,} with no imagery. Written to {outcome.artefact}"
             )
+        self._note_unchanged(outcome.result)
         if self.format_combo.currentData() == "library" and self.destination:
             self.library_written.emit(Path(self.destination))
         self._teardown()

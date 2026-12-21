@@ -222,7 +222,11 @@ class LibraryTab(QWidget):
             cells = (
                 _Cell(row["park"]),
                 _Cell(row["version"]),
-                _Cell(date or "—", version_sort_key(row["version"], label)),
+                # Shown as the server words it -- "Jul '26 (Late)" -- because
+                # a month can carry two or three maps and Early/Mid/Late is
+                # the only thing that tells them apart. Sorted by the date
+                # parsed out of it, which that text cannot do for itself.
+                _Cell(label or date or "—", version_sort_key(row["version"], label)),
                 _Cell(f"{row['tiles']:,}", row["tiles"]),
                 _Cell(f"{row['stored']:,}", row["stored"]),
                 _Cell(f"{reused:,}", reused),
@@ -230,10 +234,7 @@ class LibraryTab(QWidget):
                 _Cell("yes" if finished else "unfinished", bool(finished)),
             )
             if date:
-                cells[2].setToolTip(
-                    f"{label}  ·  version {row['version']}" if label
-                    else f"version {row['version']}"
-                )
+                cells[2].setToolTip(f"{date}  ·  version {row['version']}")
             else:
                 # Saying which label was read matters more here than anywhere:
                 # it is the difference between "nobody knows" and "the parser

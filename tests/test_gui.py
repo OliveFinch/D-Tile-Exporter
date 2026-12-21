@@ -203,17 +203,34 @@ def test_estimate_matches_the_published_scale_reference(qapp, context):
     drain(qapp)
     select(tab.version_combo, "801755166")
 
-    # The tab defaults to the park minimum through z17.
-    assert (tab.min_zoom.value(), tab.max_zoom.value()) == (11, 17)
-
     # The published reference counts the declared rectangles.
     tab.use_coverage.setChecked(False)
+    tab.min_zoom.setValue(11)
+    tab.max_zoom.setValue(17)
     assert tab.plan.total_tiles == 37_850
     assert "37,850 tiles" in tab.estimate_label.text()
 
     tab.max_zoom.setValue(20)
     assert tab.plan.total_tiles == 575_450
     assert "very large job" in tab.estimate_label.text()
+
+
+def test_the_zoom_range_defaults_to_the_whole_server(qapp, context):
+    """Archiving wants the whole map.
+
+    A shallower default quietly left off most of the tiles -- z18 to z20 are
+    98% of WDW -- and nothing in a finished job said they were missing.
+    """
+    tab = DownloadTab(context)
+    tab.reload_parks()
+    drain(qapp)
+    select(tab.park_combo, "wdw")
+    drain(qapp)
+    assert (tab.min_zoom.value(), tab.max_zoom.value()) == (11, 20)
+
+    select(tab.park_combo, "hkdl")
+    drain(qapp)
+    assert (tab.min_zoom.value(), tab.max_zoom.value()) == (14, 20)
 
 
 def test_measured_coverage_is_on_without_being_asked_for(qapp, context):
@@ -237,9 +254,9 @@ def test_measured_coverage_is_on_without_being_asked_for(qapp, context):
 
     # 40 more than the declared bounds: z12's imagery starts four columns west
     # of where the config says it does, and those were never being asked for.
-    assert tab.plan.total_tiles == 37_890
+    assert tab.plan.total_tiles == 575_490
     tab.use_coverage.setChecked(False)
-    assert tab.plan.total_tiles == 37_850
+    assert tab.plan.total_tiles == 575_450
 
 
 def test_zoom_spinboxes_are_clamped_to_the_park_range(qapp, context):
@@ -1383,7 +1400,11 @@ def test_the_library_dates_each_version_from_its_label(qapp, tmp_path):
         tab.table.item(r, 1).text(): tab.table.item(r, 2).text()
         for r in range(tab.table.rowCount())
     }
-    assert dates == {"47": "2017-05", "105": "2018-06"}
+    # The server's own wording, because a month can hold two or three maps
+    # and Early/Mid/Late is the only thing that separates them.
+    assert dates == {"47": "May \'17", "105": "Jun \'18"}
+    # ...still ordered by the date parsed out of that text.
+    assert [tab.table.item(r, 1).text() for r in range(2)] == ["47", "105"]
 
 
 def test_the_library_opens_sorted_oldest_first(qapp, tmp_path):
@@ -1444,7 +1465,7 @@ def test_an_undated_version_says_so_rather_than_guessing(qapp, tmp_path):
 
     tab = LibraryTab()
     tab.set_root(tmp_path)
-    assert tab.table.item(0, 2).text() == "—"
+    assert tab.table.item(0, 2).text() == "Unknown 1", "show what the server says"
     tip = tab.table.item(0, 2).toolTip()
     assert "when this map is from" in tip
     assert "Unknown 1" in tip, "say which label was read, not just that it failed"
@@ -1638,7 +1659,8 @@ def test_a_stopped_chain_says_why(qapp, context, tmp_path):
         error=TilearcError("25 tile positions in a row were absent from all "
                            "67 versions. Open this: https://cdn.test/1/2/3.jpg"),
         coordinates_done=0,
-        result=SimpleNamespace(fetched=0, missing=219, failed=0),
+        result=SimpleNamespace(fetched=0, missing=219, failed=0,
+                               unchanged=0, unchanged_bytes=0),
         manifest={"bytesSavedBySharing": 0},
         root=tmp_path,
     )
@@ -1647,3 +1669,359 @@ def test_a_stopped_chain_says_why(qapp, context, tmp_path):
     log = tab.log.toPlainText()
     assert "absent from all 67 versions" in log, log
     assert "https://cdn.test/1/2/3.jpg" in log, "the URL to check must survive"
+
+
+# ---------------------------------------------------------------------------
+# archiving a version whose predecessors are missing
+# ---------------------------------------------------------------------------
+
+
+def _gap_tab(qapp, context, tmp_path, version):
+    """A library holding wdw 47 and 105, set up to archive `version`."""
+    _library(tmp_path)
+    tab = DownloadTab(context)
+    tab.reload_parks()
+    drain(qapp)
+    select(tab.park_combo, "wdw")
+    drain(qapp)
+    _select_format(tab, "library")
+    tab._set_destination(tmp_path)
+    select(tab.version_combo, version)
+    drain(qapp)
+    return tab
+
+
+def test_the_next_version_in_sequence_is_not_a_gap(qapp, context, tmp_path):
+    """47 and 105 are archived; 106 is the one that follows them."""
+    tab = _gap_tab(qapp, context, tmp_path, "106")
+    assert tab._archived_versions() == {"47", "105"}
+    assert tab._confirm_no_gap() is True
+
+
+def test_the_oldest_version_is_never_a_gap(qapp, context, tmp_path):
+    tab = _gap_tab(qapp, context, tmp_path, "47")
+    assert tab._confirm_no_gap() is True
+
+
+def test_skipping_versions_asks_first_and_names_the_one_before(
+    qapp, context, tmp_path, monkeypatch
+):
+    """The library diffs against what it holds, so a gap changes the meaning."""
+    from PySide6.QtWidgets import QMessageBox
+
+    tab = _gap_tab(qapp, context, tmp_path, "108")
+    asked = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *args, **kwargs: (asked.append(args[2]), QMessageBox.Cancel)[1],
+    )
+    assert tab._confirm_no_gap() is False
+
+    assert asked, "a gap must be raised before the job, not after"
+    text = asked[0]
+    assert "107" in text, "name the version published just before this one"
+    assert "just before" in text
+
+
+def test_a_gap_cancelled_does_not_start_the_job(qapp, context, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    tab = _gap_tab(qapp, context, tmp_path, "108")
+    # _start walks every pre-flight check; stub them all or the first one that
+    # really opens blocks the test for ever.
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Cancel)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: QMessageBox.Yes)
+    tab._start()
+    drain(qapp)
+    assert tab._thread is None
+
+
+def test_an_empty_library_counts_every_earlier_version_as_missing(
+    qapp, context, tmp_path, monkeypatch
+):
+    from PySide6.QtWidgets import QMessageBox
+
+    tab = DownloadTab(context)
+    tab.reload_parks()
+    drain(qapp)
+    select(tab.park_combo, "wdw")
+    drain(qapp)
+    _select_format(tab, "library")
+    tab._set_destination(tmp_path)          # nothing archived here at all
+    select(tab.version_combo, "106")
+    drain(qapp)
+
+    assert tab._archived_versions() == set()
+    asked = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *args, **kwargs: (asked.append(args[2]), QMessageBox.Cancel)[1],
+    )
+    assert tab._confirm_no_gap() is False
+    assert "105" in asked[0]
+
+
+def test_the_other_formats_have_no_history_to_gap(qapp, context, tmp_path):
+    """Only a library diffs against earlier versions, so only it can gap."""
+    tab = _gap_tab(qapp, context, tmp_path, "108")
+    for fmt in ("dir", "zip", "mbtiles"):
+        _select_format(tab, fmt)
+        assert tab._archived_versions() is None
+        assert tab._confirm_no_gap() is True
+
+
+# ---------------------------------------------------------------------------
+# the Preview tab: looking at the archive
+# ---------------------------------------------------------------------------
+
+
+def _tile_bytes(colour: str) -> bytes:
+    """A real 256x256 JPEG, so the whole read-decode-draw path is exercised."""
+    from PySide6.QtCore import QBuffer, QByteArray
+    from PySide6.QtGui import QColor, QImage
+
+    image = QImage(256, 256, QImage.Format_RGB32)
+    image.fill(QColor(colour))
+    # The QByteArray has to outlive the QBuffer that writes into it; a
+    # temporary here is collected underneath Qt and takes the process with it.
+    data = QByteArray()
+    buffer = QBuffer(data)
+    buffer.open(QBuffer.WriteOnly)
+    image.save(buffer, "JPEG", 100)
+    buffer.close()
+    return bytes(data)
+
+
+def _picture_library(root, versions=("47", "105")):
+    """A 3x2 map at z11, red in the first version and blue in the second."""
+    from tilearc.config import ParkConfig, TileBounds, VersionEntry
+    from tilearc.library import LibraryWriter
+    from tilearc.plan import JobPlan, ZoomPlan
+
+    park = ParkConfig(
+        park_id="wdw", label="WDW", tile_template="https://cdn/{z}/{x}/{y}.jpg",
+        min_zoom=11, max_zoom=11, y_scheme="xyz",
+        bounds_by_zoom={11: TileBounds(0, 2, 0, 1)},
+    )
+    colours = {"47": "#ff0000", "105": "#0000ff"}
+    labels = {"47": "May '17", "105": "Jun '18"}
+    for version in versions:
+        plan = JobPlan(park=park,
+                       version=VersionEntry(code=version, label=labels[version]),
+                       zooms=[ZoomPlan(11, TileBounds(0, 2, 0, 1))], modes=[])
+        writer = LibraryWriter(root, plan)
+        writer.open()
+        for x in range(3):
+            for y in range(2):
+                # (0,0) never changes, so in 105 it still lives in 47's folder.
+                shade = "47" if (x, y) == (0, 0) else version
+                writer.write_tile(11, x, y, "", _tile_bytes(colours[shade]))
+        writer.finalize({"park": {"id": "wdw"}}, complete=True)
+        writer.catalogue.close()
+
+
+def test_the_preview_finds_the_parks_versions_and_zooms(qapp, tmp_path):
+    from tilearc_gui.preview_tab import PreviewTab
+
+    _picture_library(tmp_path)
+    tab = PreviewTab()
+    tab.set_root(tmp_path)
+
+    assert [tab.park_combo.itemText(i) for i in range(tab.park_combo.count())] == ["wdw"]
+    versions = [tab.version_combo.itemText(i) for i in range(tab.version_combo.count())]
+    assert versions == ["47", "105"]
+    assert tab.version_combo.currentText() == "105", "open on the newest"
+    assert [tab.zoom_combo.itemData(i) for i in range(tab.zoom_combo.count())] == [11]
+    assert tab.canvas.extent == (0, 2, 0, 1)
+    assert "6 tiles over 3 x 2" in tab.status.text()
+
+
+def test_the_preview_draws_the_archived_tiles(qapp, tmp_path):
+    """Reads the JPEGs off disk and paints them; the pixels prove the path."""
+    from PySide6.QtGui import QPixmap
+    from tilearc_gui.preview_tab import PreviewTab
+
+    _picture_library(tmp_path)
+    tab = PreviewTab()
+    tab.set_root(tmp_path)
+    tab.canvas.resize(600, 400)
+    qapp.processEvents()
+
+    shot = QPixmap(tab.canvas.viewport().size())
+    tab.canvas.viewport().render(shot)
+    image = shot.toImage()
+
+    # The picture of version 105 is composed from two folders at once: the
+    # tile that changed is 105's own blue, and the one that never changed is
+    # still the red file sitting in 47's folder. Drawing both is the point.
+    changed = image.pixelColor(300, 10)
+    assert changed.blue() > 200 and changed.red() < 60, changed.name()
+    unchanged = image.pixelColor(10, 10)
+    assert unchanged.red() > 200 and unchanged.blue() < 60, unchanged.name()
+
+
+def test_the_preview_shows_a_version_its_unchanged_tiles_too(qapp, tmp_path):
+    """wdw/105/11/0/0.jpg does not exist; 105 still has that tile."""
+    from tilearc_gui.preview_tab import PreviewTab
+
+    _picture_library(tmp_path)
+    assert not (tmp_path / "wdw" / "105" / "11" / "0" / "0.jpg").exists()
+
+    tab = PreviewTab()
+    tab.set_root(tmp_path)
+    assert tab.version_combo.currentText() == "105"
+
+    where = tab.canvas.describe(0, 0)
+    assert "stored in version 47" in where, where
+    assert tab.canvas.describe(1, 0).endswith("11/1/0"), "changed, so it is 105's own"
+
+
+def test_the_preview_says_when_a_tile_is_not_in_this_version(qapp, tmp_path):
+    from tilearc_gui.preview_tab import PreviewTab
+
+    _picture_library(tmp_path)
+    tab = PreviewTab()
+    tab.set_root(tmp_path)
+    assert "not in this version" in tab.canvas.describe(9, 9)
+
+
+def test_the_preview_only_asks_for_the_tiles_on_screen(qapp, tmp_path):
+    """A z20 layer is 344,064 tiles. The window must bound the query."""
+    from tilearc_gui.preview_tab import PreviewTab
+
+    _picture_library(tmp_path)
+    tab = PreviewTab()
+    tab.set_root(tmp_path)
+    tab.canvas.resize(300, 300)      # about one tile across
+    qapp.processEvents()
+
+    window = tab.canvas.visible_tiles()
+    assert window is not None
+    x_from, x_to, y_from, y_to = window
+    assert (x_from, y_from) == (0, 0)
+    assert x_to <= 2 and y_to <= 1, "clamped to the extent, not the whole world"
+
+
+def test_tms_rows_can_be_turned_the_right_way_up(qapp, tmp_path):
+    """Shanghai counts rows up from the south, so its archive draws inverted."""
+    from tilearc_gui.preview_tab import PreviewTab
+
+    _picture_library(tmp_path)
+    tab = PreviewTab()
+    tab.set_root(tmp_path)
+
+    assert tab.canvas.tile_at(10, 10) == (0, 0)
+    tab.flip.setChecked(True)
+    assert tab.canvas.flip_rows
+    assert tab.canvas.tile_at(10, 10) == (0, 1), "top row is now the far y"
+
+
+def test_the_preview_on_a_folder_with_no_catalogue(qapp, tmp_path):
+    from tilearc.library import CATALOGUE_NAME
+    from tilearc_gui.preview_tab import PreviewTab
+
+    tab = PreviewTab()
+    tab.set_root(tmp_path)
+    assert CATALOGUE_NAME in tab.status.text()
+    assert not (tmp_path / CATALOGUE_NAME).exists(), "must not create one"
+
+
+def test_a_finished_download_opens_in_the_preview_too(qapp, context, monkeypatch):
+    from tilearc_gui.main_window import MainWindow
+
+    window = MainWindow()
+    drain(qapp)
+    assert "Preview" in [window.tabs.tabText(i) for i in range(window.tabs.count())]
+
+    seen = []
+    monkeypatch.setattr(window.preview_tab, "set_root", lambda root: seen.append(root))
+    window.download_tab.library_written.emit("/somewhere")
+    assert seen == ["/somewhere"]
+
+
+# ---------------------------------------------------------------------------
+# asking the server whether a tile changed, instead of downloading it
+# ---------------------------------------------------------------------------
+
+
+def test_conditional_requests_are_on_and_reach_the_job(qapp, context, tmp_path):
+    tab = DownloadTab(context)
+    tab.reload_parks()
+    drain(qapp)
+    select(tab.park_combo, "wdw")
+    drain(qapp)
+
+    assert tab.conditional.isChecked(), "a saving with no downside should be on"
+    assert not tab.recheck_unchanged.isChecked(), "recovery is not the default"
+
+
+def test_the_saving_is_reported_either_way(qapp, context, tmp_path):
+    """A server that ignores the question leaves this at zero, and without
+    the number there is no telling that from the feature being off."""
+    from types import SimpleNamespace
+
+    tab = DownloadTab(context)
+    tab.conditional.setChecked(True)
+
+    tab._note_unchanged(SimpleNamespace(unchanged=1200, unchanged_bytes=30_000_000))
+    assert "1,200 tiles were confirmed unchanged" in tab.log.toPlainText()
+    assert "MB not transferred" in tab.log.toPlainText()
+
+    tab.log.clear()
+    tab._note_unchanged(SimpleNamespace(unchanged=0, unchanged_bytes=0))
+    assert "does not answer conditional requests" in tab.log.toPlainText()
+
+    tab.log.clear()
+    tab.conditional.setChecked(False)
+    tab._note_unchanged(SimpleNamespace(unchanged=0, unchanged_bytes=0))
+    assert tab.log.toPlainText() == "", "say nothing when it was never asked"
+
+
+def test_rechecking_drops_only_the_believed_tiles(qapp, context, tmp_path):
+    """The way back from a server whose 304 cannot be trusted."""
+    from tilearc.library import Catalogue, TileRecord
+
+    _library(tmp_path)
+    catalogue = Catalogue(tmp_path)
+    try:
+        catalogue.record(TileRecord(
+            "wdw", "106", "", 11, 0, 0, "deadbeef", 99, "47",
+            "wdw/47/11/0/0.jpg", '"tag"', True))
+        catalogue.commit()
+    finally:
+        catalogue.close()
+
+    tab = DownloadTab(context)
+    tab.reload_parks()
+    drain(qapp)
+    select(tab.park_combo, "wdw")
+    drain(qapp)
+    _select_format(tab, "library")
+    tab._set_destination(tmp_path)
+
+    assert tab._drop_believed_tiles() == 0, "not until it is asked for"
+    tab.recheck_unchanged.setChecked(True)
+    assert tab._drop_believed_tiles() == 1
+
+    catalogue = Catalogue(tmp_path)
+    try:
+        left = catalogue.db.execute(
+            "SELECT COUNT(*) AS n FROM tiles WHERE conditional = 1").fetchone()["n"]
+        downloaded = catalogue.db.execute(
+            "SELECT COUNT(*) AS n FROM tiles WHERE conditional = 0").fetchone()["n"]
+    finally:
+        catalogue.close()
+    assert left == 0
+    assert downloaded == 4, "the real tiles of 47 and 105 are untouched"
+
+
+def test_rechecking_does_nothing_without_a_library(qapp, context, tmp_path):
+    tab = DownloadTab(context)
+    tab.reload_parks()
+    drain(qapp)
+    select(tab.park_combo, "wdw")
+    drain(qapp)
+    tab.recheck_unchanged.setChecked(True)
+    _select_format(tab, "zip")
+    tab._set_destination(tmp_path)
+    assert tab._drop_believed_tiles() == 0

@@ -142,8 +142,21 @@ class ChainWriter:
     def settled(self, version: str, z: int, x: int, y: int, mode: str) -> bool:
         return self.catalogue.settled(self.park, version, mode, z, x, y)
 
-    def write(self, version: str, z: int, x: int, y: int, mode: str, data: bytes) -> None:
-        self._writer(version).write_tile(z, x, y, mode, data)
+    def unchanged_candidate(self, z: int, x: int, y: int, mode: str):
+        return self.catalogue.unchanged_candidate(self.park, mode, z, x, y)
+
+    def write_unchanged(
+        self, version: str, z: int, x: int, y: int, mode: str, candidate, etag=None
+    ) -> int:
+        return self._writer(version).write_unchanged(z, x, y, mode, candidate, etag)
+
+    def write(
+        self, version: str, z: int, x: int, y: int, mode: str, data: bytes,
+        etag: str | None = None,
+    ) -> None:
+        # The etag travels with the tile: it is what lets the *next* version
+        # ask whether this one is still current instead of downloading it.
+        self._writer(version).write_tile(z, x, y, mode, data, etag)
 
     def record_absent(self, version: str, z: int, x: int, y: int, mode: str) -> None:
         self.catalogue.record_absent(self.park, version, mode, z, x, y)
@@ -267,7 +280,16 @@ class ChainDownloader(Downloader):
         # not finished until every version of it has been asked for. The
         # counting belongs to the base class -- doing it here as well counts
         # every request twice.
-        self.chain_writer.write(version, z, x, y, mode, body)
+        self.chain_writer.write(version, z, x, y, mode, body, etag)
+
+    def _store_unchanged(
+        self, z, x, y, mode, version, candidate, etag, attempts
+    ) -> int:
+        # No state row, for the reason _store_tile gives: the coordinate is
+        # what resume tracks, and it is not done until every version is.
+        return self.chain_writer.write_unchanged(
+            version, z, x, y, mode, candidate, etag
+        )
 
     def _note_missing(self, z, x, y, mode, version, attempts) -> None:
         self.chain_writer.record_absent(version, z, x, y, mode)
@@ -355,6 +377,8 @@ def chain_manifest(plan: ChainPlan, writer: ChainWriter, result) -> dict[str, An
         "tilesSharedWithEarlierVersions": writer.shared,
         "bytesSavedBySharing": writer.shared_bytes,
         "fetched": result.fetched,
+        "unchangedOnTheServersWord": result.unchanged,
+        "bytesNotTransferred": result.unchanged_bytes,
         "absent": result.missing,
         "failed": result.failed,
         "library": {"root": str(writer.root), "catalogue": CATALOGUE_NAME,

@@ -35,6 +35,11 @@ from .writers.base import TileWriter
 #: connections against someone else's production CDN.
 CONCURRENCY_WARN_THRESHOLD = 10
 
+#: A conditional request answered "same as the one you named". Kept apart from
+#: `Outcome`, because whether 304 means this depends on what we sent, which a
+#: response classifier has no way to know.
+UNCHANGED = "unchanged"
+
 #: Statuses that mean "you are going too fast" rather than "this tile is broken".
 #: 429 is explicit; 503 is what CDNs return when shedding load, and treating it
 #: as push-back too is the difference between easing off and being blocked.
@@ -62,6 +67,15 @@ class DownloadOptions:
     #: every version, so 200 responses can be only three positions -- far too
     #: little to condemn a job on. See `ChainDownloader._check_all_missing`.
     chain_absent_probe: int = 25
+    #: Send the previous version's validator with each request, so a tile that
+    #: has not changed comes back as 304 with no body. Costs the same number of
+    #: requests; saves the transfer. Harmless where a server ignores it -- the
+    #: tile simply arrives as it always did.
+    conditional: bool = True
+    #: Every Nth "unchanged" reply, ask for the tile properly and check the
+    #: server was telling the truth. 0 disables the check, which is not
+    #: advisable: see `Downloader._verify_unchanged`.
+    conditional_probe: int = 200
     #: After this many consecutive "missing" responses *following* successful
     #: ones, re-request one of them to check the verdict is real. 0 disables.
     #: See :meth:`Downloader._verify_missing_run`.
@@ -74,6 +88,9 @@ class DownloadResult:
     missing: int = 0
     failed: int = 0
     skipped: int = 0
+    #: Tiles the server confirmed unchanged without sending them.
+    unchanged: int = 0
+    unchanged_bytes: int = 0
     total_bytes: int = 0
     interrupted: bool = False
     warnings: list[str] = field(default_factory=list)
@@ -127,6 +144,10 @@ class Downloader:
         #: re-probed every few hundred tiles for the whole run.
         self._next_missing_check = 0
         self._verifying = False
+        #: "Unchanged" replies since one was last checked against the real
+        #: tile, and a guard so a check never nests inside itself.
+        self._unchanged_since_check = 0
+        self._verifying_unchanged = False
 
     # -- helpers -----------------------------------------------------------
 
@@ -142,6 +163,31 @@ class Downloader:
 
     def _source_for(self, mode: str, version: str) -> TileSource:
         return self._source(mode)
+
+    def _conditional_candidate(self, z: int, x: int, y: int, mode: str, version: str):
+        """A row from a version already archived, to ask "still these bytes?".
+
+        Only a library has anything to compare against; a zip or a folder of
+        tiles knows nothing about other versions, so this is None there and
+        every request goes out plain.
+        """
+        if not self.options.conditional:
+            return None
+        finder = getattr(self.writer, "unchanged_candidate", None)
+        return finder(z, x, y, mode) if finder is not None else None
+
+    def _store_unchanged(
+        self, z: int, x: int, y: int, mode: str, version: str,
+        candidate, etag: str | None, attempts: int,
+    ) -> int:
+        """File a tile the server says has not changed. Returns bytes saved."""
+        saved = self.writer.write_unchanged(z, x, y, mode, candidate, etag)
+        self.state.record(
+            z, x, y, mode, STATUS_DONE,
+            size=candidate["bytes"], etag=etag, sha256=candidate["sha256"],
+            attempts=attempts,
+        )
+        return saved
 
     def _store_tile(
         self, z: int, x: int, y: int, mode: str, version: str,
@@ -268,6 +314,66 @@ class Downloader:
         finally:
             self._verifying = False
 
+    async def _verify_unchanged(
+        self, client: httpx.AsyncClient, limiter,
+        z: int, x: int, y: int, mode: str, version: str, candidate,
+    ) -> None:
+        """Check, now and then, that an "unchanged" reply told the truth.
+
+        A conditional request trades the bytes for the server's word that they
+        are the bytes we already have. That word is worth taking -- it is the
+        whole saving -- but a wrong one files a tile into the archive that was
+        never on the server, with a hash nobody computed, and nothing
+        downstream would ever notice: the file it points at opens perfectly,
+        because it is some other version's real tile.
+
+        So every so often, ask for the tile properly and compare. The cost is
+        one request in `conditional_probe`; what it buys is that a server which
+        answers 304 wrongly is caught in the first few hundred tiles rather
+        than discovered in a year.
+        """
+        probe = self.options.conditional_probe
+        if probe <= 0 or self._verifying_unchanged:
+            return
+        self._unchanged_since_check += 1
+        if self._unchanged_since_check < probe:
+            return
+        self._unchanged_since_check = 0
+
+        self._verifying_unchanged = True
+        try:
+            source = self._source_for(mode, version)
+            headers = self._headers.setdefault(mode, source.request_headers())
+            await limiter.acquire()
+            try:
+                response = await client.get(source.url(z, x, y), headers=headers)
+            except (httpx.TimeoutException, httpx.TransportError):
+                return  # Inconclusive. Check again after the next run of them.
+            if response.status_code != 200 or not response.content:
+                return
+
+            digest = hashlib.sha256(response.content).hexdigest()
+            if digest == candidate["sha256"]:
+                self.log(
+                    f"checked {z}/{x}/{y} against the server after {probe:,} "
+                    f"unchanged replies — it really is the same tile"
+                )
+                return
+
+            self._abort(TilearcError(
+                f"the server answered 'not modified' for {z}/{x}/{y} in version "
+                f"{version}, but downloading it just now gave different bytes.\n"
+                f"  Every tile this run recorded as unchanged is therefore "
+                f"suspect: they were filed as copies of an earlier version "
+                f"without ever being fetched.\n"
+                f"  Turn off 'Trust the server when it says a tile has not "
+                f"changed' and run again with 'Re-check tiles the server called "
+                f"unchanged' ticked, which drops exactly those records and asks "
+                f"for them properly."
+            ))
+        finally:
+            self._verifying_unchanged = False
+
     # -- one tile ----------------------------------------------------------
 
     async def _fetch_tile(
@@ -277,6 +383,11 @@ class Downloader:
         source = self._source_for(mode, version)
         url = source.url(z, x, y)
         headers = self._headers.setdefault(mode, source.request_headers())
+        # Looked up once, not per attempt: it is a database read, and the
+        # answer cannot change while this tile is in flight.
+        candidate = self._conditional_candidate(z, x, y, mode, version)
+        if candidate is not None:
+            headers = {**headers, "If-None-Match": candidate["etag"]}
         attempts = 0
 
         while not self._stop.is_set():
@@ -286,12 +397,35 @@ class Downloader:
                 response = await client.get(url, headers=headers)
                 status = response.status_code
                 body = response.content
-                outcome = source.classify(status, len(body))
+                # A 304 is only an answer to a question we asked. Unsolicited,
+                # it is a broken server, and classify treats it as such.
+                outcome = (
+                    UNCHANGED if status == 304 and candidate is not None
+                    else source.classify(status, len(body))
+                )
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 status, body, outcome = 0, b"", Outcome.RETRY
                 last_error: str | None = f"{type(exc).__name__}: {exc}"
             else:
                 last_error = None if outcome != Outcome.RETRY else f"HTTP {status}"
+
+            if outcome == UNCHANGED:
+                self._had_success = True
+                self._error_streak = 0
+                self._missing_run = 0
+                self._next_missing_check = 0
+                self._seen += 1
+                saved = self._store_unchanged(
+                    z, x, y, mode, version, candidate,
+                    response.headers.get("ETag") or candidate["etag"], attempts,
+                )
+                self.result.unchanged += 1
+                self.result.unchanged_bytes += saved
+                self.progress.update(ok=1)
+                await self._verify_unchanged(
+                    client, limiter, z, x, y, mode, version, candidate
+                )
+                return
 
             if outcome == Outcome.OK:
                 self._had_success = True
