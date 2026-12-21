@@ -1245,12 +1245,19 @@ class DownloadTab(QWidget):
                 f"here, but {len(missing)} older one(s) are not."
             )
 
+        # Named, not just counted: a count sends you diffing the Library tab
+        # against a ninety-eight entry dropdown by eye.
+        shown = ", ".join(f"{labels[v]} ({v})" for v in missing[:10])
+        if len(missing) > 10:
+            shown += f", and {len(missing) - 10} more"
+
         answer = QMessageBox.question(
             self,
             "Earlier versions are missing from this library",
             f"{lead}\n\n"
             f"{len(missing)} of the {len(earlier)} versions published before "
-            f"{labels.get(code, code)} ({code}) have not been archived here.\n\n"
+            f"{labels.get(code, code)} ({code}) have not been archived here:\n\n"
+            f"    {shown}\n\n"
             f"A library keeps a tile only where it differs from what it already "
             f"holds, so a version's folder reads as what that update changed. "
             f"With the ones in between missing, this version is compared against "
