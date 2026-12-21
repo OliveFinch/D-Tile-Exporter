@@ -369,6 +369,36 @@ class Catalogue:
             "SELECT DISTINCT z FROM tiles WHERE park=? AND version=? AND mode=? "
             "ORDER BY z", (park, version, mode))]
 
+    def changed_in(
+        self, park: str, version: str, mode: str, z: int,
+        x_from: int, x_to: int, y_from: int, y_to: int,
+    ) -> set[tuple[int, int]]:
+        """The tiles this version holds in its own folder: what it changed.
+
+        `stored_in = version` is exactly the test, and it is the same one the
+        library uses to decide whether to write a file at all: a tile whose
+        bytes matched an earlier version was recorded against that version's
+        copy instead. The oldest version archived therefore "changed"
+        everything, having nothing behind it to differ from.
+        """
+        return {
+            (r["x"], r["y"])
+            for r in self.db.execute(
+                "SELECT x, y FROM tiles "
+                "WHERE park=? AND version=? AND mode=? AND z=? AND stored_in = version "
+                "AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?",
+                (park, version, mode, z, x_from, x_to, y_from, y_to),
+            )
+        }
+
+    def count_changed(self, park: str, version: str, mode: str, z: int) -> int:
+        row = self.db.execute(
+            "SELECT COUNT(*) AS n FROM tiles "
+            "WHERE park=? AND version=? AND mode=? AND z=? AND stored_in = version",
+            (park, version, mode, z),
+        ).fetchone()
+        return row["n"] if row else 0
+
     def count_tiles(self, park: str, version: str, mode: str, z: int) -> int:
         """How many tiles this zoom holds. Counted by the database, which does
         not have to build a row object per tile to do it."""

@@ -63,6 +63,18 @@ def _preview_tab(root=None):
     return tab
 
 
+def _shown(qapp, tab, width=700, height=560):
+    """Lay the tab out for real.
+
+    An unshown widget has no settled viewport size, and `render` polishing it
+    mid-test moves the map under the very pixels being sampled.
+    """
+    tab.resize(width, height)
+    tab.show()
+    qapp.processEvents()
+    return tab
+
+
 @pytest.fixture
 def context(fixtures_dir):
     ctx = AppContext()
@@ -1881,20 +1893,28 @@ def test_the_preview_draws_the_archived_tiles(qapp, tmp_path):
     """Reads the JPEGs off disk and paints them; the pixels prove the path."""
     from PySide6.QtGui import QPixmap
     _picture_library(tmp_path)
-    tab = _preview_tab(tmp_path)
-    tab.canvas.resize(600, 400)
-    qapp.processEvents()
+    tab = _shown(qapp, _preview_tab(tmp_path))
+    canvas = tab.canvas
 
-    shot = QPixmap(tab.canvas.viewport().size())
-    tab.canvas.viewport().render(shot)
+    shot = QPixmap(canvas.viewport().size())
+    canvas.viewport().render(shot)
     image = shot.toImage()
+
+    # Sample the middle of each tile as the canvas itself lays them out: a map
+    # narrower than the window is centred, so a fixed pixel is not a tile.
+    ox, oy = canvas._origin()
+    span = int(canvas._span())
+
+    def middle_of(tx, ty):
+        return image.pixelColor(ox + tx * span + span // 2,
+                                oy + ty * span + span // 2)
 
     # The picture of version 105 is composed from two folders at once: the
     # tile that changed is 105's own blue, and the one that never changed is
     # still the red file sitting in 47's folder. Drawing both is the point.
-    changed = image.pixelColor(300, 10)
+    changed = middle_of(1, 0)
     assert changed.blue() > 200 and changed.red() < 60, changed.name()
-    unchanged = image.pixelColor(10, 10)
+    unchanged = middle_of(0, 0)
     assert unchanged.red() > 200 and unchanged.blue() < 60, unchanged.name()
 
 
@@ -2058,8 +2078,12 @@ def test_rechecking_does_nothing_without_a_library(qapp, context, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _pyramid_library(root):
-    """Two zoom levels of one version, z12 being z11 doubled."""
+def _pyramid_library(root, versions=("47",)):
+    """Two zoom levels, z12 being z11 doubled.
+
+    With more than one version, each later one changes a single tile, so
+    "what changed here" has an answer worth looking at.
+    """
     from tilearc.config import ParkConfig, TileBounds, VersionEntry
     from tilearc.library import LibraryWriter
     from tilearc.plan import JobPlan, ZoomPlan
@@ -2069,24 +2093,32 @@ def _pyramid_library(root):
         min_zoom=11, max_zoom=12, y_scheme="xyz",
         bounds_by_zoom={11: TileBounds(0, 3, 0, 3)},
     )
-    plan = JobPlan(park=park, version=VersionEntry(code="47", label="May '17"),
-                   zooms=[ZoomPlan(11, TileBounds(0, 3, 0, 3))], modes=[])
-    writer = LibraryWriter(root, plan)
-    writer.open()
-    for z, side in ((11, 4), (12, 8)):
-        for x in range(side):
-            for y in range(side):
-                writer.write_tile(z, x, y, "", _tile_bytes("#204080"))
-    writer.finalize({"park": {"id": "wdw"}}, complete=True)
-    writer.catalogue.close()
+    labels = {"47": "May '17", "105": "Jun '18", "106": "Jul '18"}
+    for index, version in enumerate(versions):
+        plan = JobPlan(
+            park=park,
+            version=VersionEntry(code=version, label=labels.get(version, version)),
+            zooms=[ZoomPlan(11, TileBounds(0, 3, 0, 3))], modes=[],
+        )
+        writer = LibraryWriter(root, plan)
+        writer.open()
+        for z, side in ((11, 4), (12, 8)):
+            for x in range(side):
+                for y in range(side):
+                    # Tile (1,1) is repainted by each version after the first.
+                    colour = ("#208040" if (x, y) == (1, 1) and index
+                              else "#204080")
+                    body = _tile_bytes(colour)
+                    if (x, y) == (1, 1) and index:
+                        body += bytes([index])   # make each version differ
+                    writer.write_tile(z, x, y, "", body)
+        writer.finalize({"park": {"id": "wdw"}}, complete=True)
+        writer.catalogue.close()
 
 
-def _map_tab(qapp, tmp_path, width=300, height=200):
+def _map_tab(qapp, tmp_path, width=420, height=360):
     _pyramid_library(tmp_path)
-    tab = _preview_tab(tmp_path)
-    tab.canvas.resize(width, height)
-    qapp.processEvents()
-    return tab
+    return _shown(qapp, _preview_tab(tmp_path), width, height)
 
 
 def test_the_map_has_no_scrollbars_to_aim_at(qapp, tmp_path):
@@ -2103,6 +2135,10 @@ def test_dragging_moves_the_map_under_the_hand(qapp, tmp_path):
     canvas = tab.canvas
     canvas.horizontalScrollBar().setValue(200)
     canvas.verticalScrollBar().setValue(150)
+    # Read back: the range depends on the laid-out viewport, so the value set
+    # may have been clamped. What matters is how far the drag moves it.
+    start_h = canvas.horizontalScrollBar().value()
+    start_v = canvas.verticalScrollBar().value()
 
     def press(x, y, kind):
         event = QMouseEvent(kind, QPointF(x, y), Qt.LeftButton,
@@ -2114,8 +2150,8 @@ def test_dragging_moves_the_map_under_the_hand(qapp, tmp_path):
     canvas.mouseMoveEvent(press(130, 120, QMouseEvent.Type.MouseMove))
 
     # Dragged 30 right and 20 down, so the view moved 30 left and 20 up.
-    assert canvas.horizontalScrollBar().value() == 170
-    assert canvas.verticalScrollBar().value() == 130
+    assert canvas.horizontalScrollBar().value() == start_h - 30
+    assert canvas.verticalScrollBar().value() == start_v - 20
 
     canvas.mouseReleaseEvent(press(130, 120, QMouseEvent.Type.MouseButtonRelease))
     assert canvas.viewport().cursor().shape() == Qt.OpenHandCursor
@@ -2143,35 +2179,59 @@ def test_dragging_does_not_report_tiles_underneath(qapp, tmp_path):
     assert seen == []
 
 
-def test_the_wheel_zooms_rather_than_scrolls(qapp, tmp_path):
+def _wheel(dy, x=150, y=100):
     from PySide6.QtCore import QPoint, QPointF
     from PySide6.QtGui import QWheelEvent
 
+    return QWheelEvent(
+        QPointF(x, y), QPointF(x, y), QPoint(0, 0), QPoint(0, dy),
+        Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False,
+    )
+
+
+def test_one_notch_of_the_wheel_is_not_a_whole_level(qapp, tmp_path):
+    """A level per notch made the map leap. Three notches is a level."""
     tab = _map_tab(qapp, tmp_path)
     assert [tab.zoom_combo.itemData(i) for i in range(tab.zoom_combo.count())] == [11, 12]
     assert tab.zoom_combo.currentData() == 11
+    assert tab.canvas.scale == 1.0
 
-    def wheel(dy):
-        return QWheelEvent(
-            QPointF(150, 100), QPointF(150, 100), QPoint(0, 0), QPoint(0, dy),
-            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False,
-        )
+    tab.canvas.wheelEvent(_wheel(120))
+    assert tab.zoom_combo.currentData() == 11, "still the same level"
+    assert tab.canvas.scale == pytest.approx(2 ** (1 / 3), abs=0.01), "drawn bigger"
 
-    tab.canvas.wheelEvent(wheel(120))
-    assert tab.zoom_combo.currentData() == 12, "wheel up goes deeper"
-    tab.canvas.wheelEvent(wheel(-120))
-    assert tab.zoom_combo.currentData() == 11, "and back out"
+    tab.canvas.wheelEvent(_wheel(120))
+    assert tab.zoom_combo.currentData() == 11
+    tab.canvas.wheelEvent(_wheel(120))
+    assert tab.zoom_combo.currentData() == 12, "three notches hands over"
+    assert tab.canvas.scale == pytest.approx(1.0, abs=0.01), "and starts again at 1"
+
+
+def test_zooming_back_out_hands_the_level_back(qapp, tmp_path):
+    tab = _map_tab(qapp, tmp_path)
+    for _ in range(3):
+        tab.canvas.wheelEvent(_wheel(120))
+    assert tab.zoom_combo.currentData() == 12
+
+    for _ in range(3):
+        tab.canvas.wheelEvent(_wheel(-120))
+    assert tab.zoom_combo.currentData() == 11
+    assert tab.canvas.scale == pytest.approx(1.0, abs=0.01)
 
 
 def test_the_wheel_stops_at_the_ends(qapp, tmp_path):
     from PySide6.QtCore import QPoint
 
     tab = _map_tab(qapp, tmp_path)
-    tab.canvas.zoom_requested.emit(-1, QPoint(150, 100))
+    for _ in range(20):
+        tab.canvas.zoom_requested.emit(0.5, QPoint(150, 100))
     assert tab.zoom_combo.currentData() == 11, "no shallower level exists"
-    tab.canvas.zoom_requested.emit(1, QPoint(150, 100))
-    tab.canvas.zoom_requested.emit(1, QPoint(150, 100))
+    assert tab.canvas.scale >= 0.25
+
+    for _ in range(40):
+        tab.canvas.zoom_requested.emit(2.0, QPoint(150, 100))
     assert tab.zoom_combo.currentData() == 12, "and no deeper one"
+    assert tab.canvas.scale <= 4.0
 
 
 def test_zooming_keeps_what_is_under_the_pointer_under_it(qapp, tmp_path):
@@ -2187,11 +2247,29 @@ def test_zooming_keeps_what_is_under_the_pointer_under_it(qapp, tmp_path):
     before = canvas.tile_point_at(point.x(), point.y())
     assert before is not None
 
-    canvas.zoom_requested.emit(1, point)
+    canvas.zoom_requested.emit(2.0, point)
     after = canvas.tile_point_at(point.x(), point.y())
 
     # One tile at z11 is four at z12, so the same ground is twice the number.
-    assert after == pytest.approx((before[0] * 2, before[1] * 2), abs=0.02)
+    assert after == pytest.approx((before[0] * 2, before[1] * 2), abs=0.05)
+
+
+def test_zooming_within_a_level_also_holds_the_point(qapp, tmp_path):
+    """Between levels nothing reloads, but the anchor still has to hold."""
+    from PySide6.QtCore import QPoint
+
+    tab = _map_tab(qapp, tmp_path)
+    canvas = tab.canvas
+    canvas.horizontalScrollBar().setValue(180)
+    canvas.verticalScrollBar().setValue(140)
+
+    point = QPoint(170, 90)
+    before = canvas.tile_point_at(point.x(), point.y())
+    canvas.zoom_requested.emit(1.25, point)
+
+    assert tab.zoom_combo.currentData() == 11, "no handover at this factor"
+    assert canvas.scale == pytest.approx(1.25)
+    assert canvas.tile_point_at(point.x(), point.y()) == pytest.approx(before, abs=0.05)
 
 
 def test_double_click_zooms_in(qapp, tmp_path):
@@ -2210,3 +2288,86 @@ def test_a_map_smaller_than_the_window_is_centred(qapp, tmp_path):
     ox, oy = tab.canvas._origin()
     assert ox > 0 and oy > 0, "not jammed into the top-left corner"
     assert tab.canvas.tile_at(ox + 10, oy + 10) == (0, 0)
+
+
+# ---------------------------------------------------------------------------
+# stepping through versions to see what moved
+# ---------------------------------------------------------------------------
+
+
+def test_changing_version_keeps_where_you_were_looking(qapp, tmp_path):
+    """Comparing versions is the point; being thrown back to the whole map
+    every time you step one is the opposite of it."""
+    _pyramid_library(tmp_path, versions=("47", "105"))
+    tab = _shown(qapp, _preview_tab(tmp_path))
+    canvas = tab.canvas
+
+    select(tab.zoom_combo, 12)
+    canvas.horizontalScrollBar().setValue(300)
+    canvas.verticalScrollBar().setValue(220)
+    view = canvas.viewport()
+    before = canvas.tile_point_at(view.width() // 2, view.height() // 2)
+    assert before is not None
+
+    assert tab.version_combo.currentText() == "105"
+    tab.version_combo.setCurrentText("47")
+    qapp.processEvents()
+
+    assert tab.zoom_combo.currentData() == 12, "the zoom level is kept"
+    after = canvas.tile_point_at(view.width() // 2, view.height() // 2)
+    assert after == pytest.approx(before, abs=0.05), "and so is the view"
+
+
+def test_changing_park_starts_afresh(qapp, tmp_path):
+    """A different map; there is nothing to come back to."""
+    _pyramid_library(tmp_path)
+    tab = _shown(qapp, _preview_tab(tmp_path))
+    tab._keep_centre = (99.0, 99.0)
+    tab._park_changed()
+    assert tab._keep_centre is None
+
+
+def test_the_changed_tiles_can_be_picked_out(qapp, tmp_path):
+    _pyramid_library(tmp_path, versions=("47", "105"))
+    tab = _shown(qapp, _preview_tab(tmp_path))
+    assert tab.version_combo.currentText() == "105"
+    assert not tab.canvas.highlight_changed
+
+    tab.show_changed.setChecked(True)
+    assert tab.canvas.highlight_changed
+    # 105 repainted exactly one tile per zoom level.
+    assert "1 changed in this version" in tab.status.text(), tab.status.text()
+
+    tab.version_combo.setCurrentText("47")
+    qapp.processEvents()
+    # The oldest has nothing behind it, so all sixteen of z11 count.
+    assert "16 changed in this version" in tab.status.text(), tab.status.text()
+
+
+def test_the_changed_tiles_are_drawn_in_red(qapp, tmp_path):
+    from PySide6.QtGui import QPixmap
+
+    _pyramid_library(tmp_path, versions=("47", "105"))
+    tab = _shown(qapp, _preview_tab(tmp_path))
+    canvas = tab.canvas
+    select(tab.zoom_combo, 11)
+    qapp.processEvents()
+
+    def colour_of(tx, ty):
+        shot = QPixmap(canvas.viewport().size())
+        canvas.viewport().render(shot)
+        ox, oy = canvas._origin()
+        span = int(canvas._span())
+        return shot.toImage().pixelColor(
+            ox + tx * span + span // 2, oy + ty * span + span // 2)
+
+    plain_changed = colour_of(1, 1)
+    plain_same = colour_of(0, 0)
+    tab.show_changed.setChecked(True)
+    qapp.processEvents()
+    marked_changed = colour_of(1, 1)
+    marked_same = colour_of(0, 0)
+
+    assert marked_changed.red() > plain_changed.red() + 20, "the changed tile reddens"
+    assert marked_same.red() == pytest.approx(plain_same.red(), abs=2), (
+        "and an unchanged one is left alone")

@@ -16,8 +16,8 @@ from __future__ import annotations
 from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRect, Qt, Signal, Slot
-from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtCore import QPoint, QRectF, Qt, Signal, Slot
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractScrollArea,
     QCheckBox,
@@ -41,6 +41,17 @@ TILE = 256
 #: is a few screens' worth of panning before anything is re-read.
 CACHE_TILES = 400
 
+#: Wheel units for one doubling. A notch is 120, so three notches take you a
+#: whole zoom level -- and because the zoom in between is drawn scaled rather
+#: than snapped, each notch is a small step rather than a jump.
+WHEEL_UNITS_PER_LEVEL = 360.0
+
+#: How far a level may be stretched before the next one should take over. The
+#: band is [1, 2): below it the level above has finer tiles for the same
+#: ground, above it the level below does. Past the ends of the pyramid there
+#: is nothing to hand over to, so it stretches further instead of stopping.
+SCALE_FLOOR, SCALE_CEILING = 0.25, 4.0
+
 
 class TileCanvas(QAbstractScrollArea):
     """A map of the archived tiles: drag to pan, wheel to zoom.
@@ -53,8 +64,10 @@ class TileCanvas(QAbstractScrollArea):
     """
 
     hovered = Signal(str)
-    #: Wheel or double-click: how many levels, and the point to keep still.
-    zoom_requested = Signal(int, object)
+    #: Wheel or double-click: the factor to zoom by, and the point to keep
+    #: still under the pointer. A factor, not a level, so the wheel moves the
+    #: map by as much as it was actually turned.
+    zoom_requested = Signal(float, object)
 
     def __init__(self) -> None:
         super().__init__()
@@ -63,6 +76,11 @@ class TileCanvas(QAbstractScrollArea):
         self.zoom = 0
         self.extent: tuple[int, int, int, int] | None = None
         self.flip_rows = False
+        #: How large this level's tiles are drawn, relative to their own 256px.
+        #: Zooming moves this smoothly and hands over to the next level when it
+        #: leaves [1, 2), which is what makes the wheel feel continuous.
+        self.scale = 1.0
+        self.highlight_changed = False
         self._cache: OrderedDict[tuple[int, int], QPixmap | None] = OrderedDict()
         # Held open rather than reopened per paint and per mouse-move. Each
         # open is only a millisecond, but at sixty repaints a second against a
@@ -91,8 +109,23 @@ class TileCanvas(QAbstractScrollArea):
         self.root = root
         self.park, self.version, self.mode, self.zoom = park, version, mode, zoom
         self.extent = extent
+        # The scale is deliberately not reset: switching level mid-zoom has
+        # already set it to whatever keeps the ground the same size.
         self._cache.clear()
         self._resize_scrollbars()
+        self.viewport().update()
+
+    def _span(self) -> float:
+        """A tile's size on screen. Everything laid out is measured in these."""
+        return TILE * self.scale
+
+    def set_scale(self, scale: float) -> None:
+        self.scale = max(SCALE_FLOOR, min(SCALE_CEILING, scale))
+        self._resize_scrollbars()
+        self.viewport().update()
+
+    def set_highlight_changed(self, on: bool) -> None:
+        self.highlight_changed = on
         self.viewport().update()
 
     def _close_catalogue(self) -> None:
@@ -128,8 +161,9 @@ class TileCanvas(QAbstractScrollArea):
             self.verticalScrollBar().setRange(0, 0)
             return
         min_x, max_x, min_y, max_y = self.extent
-        width = (max_x - min_x + 1) * TILE
-        height = (max_y - min_y + 1) * TILE
+        span = self._span()
+        width = int((max_x - min_x + 1) * span)
+        height = int((max_y - min_y + 1) * span)
         self.horizontalScrollBar().setRange(0, max(0, width - self.viewport().width()))
         self.horizontalScrollBar().setPageStep(self.viewport().width())
         self.verticalScrollBar().setRange(0, max(0, height - self.viewport().height()))
@@ -179,10 +213,11 @@ class TileCanvas(QAbstractScrollArea):
             return None
         min_x, max_x, min_y, max_y = self.extent
         ox, oy = self._origin()
-        x_from = min_x + (-ox) // TILE
-        y_from = min_y + (-oy) // TILE
-        x_to = min_x + (self.viewport().width() - ox) // TILE
-        y_to = min_y + (self.viewport().height() - oy) // TILE
+        span = self._span()
+        x_from = min_x + int((-ox) // span)
+        y_from = min_y + int((-oy) // span)
+        x_to = min_x + int((self.viewport().width() - ox) // span)
+        y_to = min_y + int((self.viewport().height() - oy) // span)
         rows = (max(min_y, y_from), min(max_y, y_to))
         if self.flip_rows:
             # Reading bottom-up: the rows on screen are mirrored in the extent.
@@ -210,14 +245,35 @@ class TileCanvas(QAbstractScrollArea):
             self.park, self.version, self.mode, self.zoom, *window
         )
 
+        # Tiles are drawn at whatever the current scale is, so between levels
+        # they are resampled rather than snapped.
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        span = self._span()
+        changed = (
+            catalogue.changed_in(
+                self.park, self.version, self.mode, self.zoom, *window)
+            if self.highlight_changed else set()
+        )
+
+        def place(x: int, y: int) -> QRectF:
+            row = (min_y + max_y - y) if self.flip_rows else y
+            return QRectF(
+                ox + (x - min_x) * span, oy + (row - min_y) * span, span, span
+            )
+
         for x, y, relpath in found:
             pixmap = self._pixmap(x, y, relpath)
             if pixmap is None:
                 continue
-            row = (min_y + max_y - y) if self.flip_rows else y
-            px = ox + (x - min_x) * TILE
-            py = oy + (row - min_y) * TILE
-            painter.drawPixmap(QRect(px, py, TILE, TILE), pixmap)
+            painter.drawPixmap(place(x, y), pixmap, QRectF(pixmap.rect()))
+
+        if changed:
+            # Over the top, so the tile is still readable underneath: what
+            # changed matters less than being able to see what it changed to.
+            painter.setPen(QPen(QColor(220, 40, 40, 220), 1))
+            painter.setBrush(QColor(220, 40, 40, 60))
+            for x, y in changed:
+                painter.drawRect(place(x, y).adjusted(0.5, 0.5, -0.5, -0.5))
 
     # -- telling you what you are looking at --------------------------------
 
@@ -226,8 +282,9 @@ class TileCanvas(QAbstractScrollArea):
             return None
         min_x, max_x, min_y, max_y = self.extent
         ox, oy = self._origin()
-        x = min_x + (px - ox) // TILE
-        row = min_y + (py - oy) // TILE
+        span = self._span()
+        x = min_x + int((px - ox) // span)
+        row = min_y + int((py - oy) // span)
         y = (min_y + max_y - row) if self.flip_rows else row
         if not (min_x <= x <= max_x and min_y <= y <= max_y):
             return None
@@ -245,8 +302,9 @@ class TileCanvas(QAbstractScrollArea):
             return None
         min_x, max_x, min_y, max_y = self.extent
         ox, oy = self._origin()
-        fx = min_x + (px - ox) / TILE
-        row = min_y + (py - oy) / TILE
+        span = self._span()
+        fx = min_x + (px - ox) / span
+        row = min_y + (py - oy) / span
         fy = (min_y + max_y + 1 - row) if self.flip_rows else row
         return fx, fy
 
@@ -256,8 +314,9 @@ class TileCanvas(QAbstractScrollArea):
             return
         min_x, max_x, min_y, max_y = self.extent
         row = (min_y + max_y + 1 - fy) if self.flip_rows else fy
-        self.horizontalScrollBar().setValue(int((fx - min_x) * TILE) - px)
-        self.verticalScrollBar().setValue(int((row - min_y) * TILE) - py)
+        span = self._span()
+        self.horizontalScrollBar().setValue(int((fx - min_x) * span) - px)
+        self.verticalScrollBar().setValue(int((row - min_y) * span) - py)
         self.viewport().update()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt's name
@@ -294,16 +353,23 @@ class TileCanvas(QAbstractScrollArea):
             self.viewport().setCursor(Qt.OpenHandCursor)
 
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt's name
-        """Zoom, rather than scroll. A map zooms under the wheel."""
-        steps = event.angleDelta().y()
-        if not steps:
+        """Zoom by as much as the wheel was turned, not a level per notch.
+
+        A trackpad sends a stream of small deltas and a mouse sends notches of
+        120. Treating either as "one level" made the map leap; this turns the
+        delta into a factor, so a notch is a third of a level and a trackpad
+        flick is proportional to the flick.
+        """
+        delta = event.angleDelta().y() or event.pixelDelta().y()
+        if not delta:
             return
-        self.zoom_requested.emit(1 if steps > 0 else -1, event.position().toPoint())
+        self.zoom_requested.emit(2 ** (delta / WHEEL_UNITS_PER_LEVEL),
+                                 event.position().toPoint())
         event.accept()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt's name
         if event.button() == Qt.LeftButton:
-            self.zoom_requested.emit(1, event.position().toPoint())
+            self.zoom_requested.emit(2.0, event.position().toPoint())
 
     def describe(self, x: int, y: int) -> str:
         """Where this tile's bytes actually are, which is the useful part."""
@@ -328,6 +394,8 @@ class PreviewTab(QWidget):
         super().__init__()
         self.library = library
         self._loading = False
+        #: Where the view was before a version change, to put it back.
+        self._keep_centre = None
         self._build()
         self.setAcceptDrops(True)
         self.library.changed.connect(lambda _root: self.reload())
@@ -364,6 +432,16 @@ class PreviewTab(QWidget):
         ):
             chooser.addWidget(QLabel(label))
             chooser.addWidget(widget)
+        self.show_changed = QCheckBox("Highlight what changed in this version")
+        self.show_changed.setToolTip(
+            "Outlines in red the tiles this version holds in its own folder — "
+            "the ones whose\nimagery differs from every version archived before "
+            "it. The oldest version\narchived has nothing behind it, so all of "
+            "it counts as changed."
+        )
+        self.show_changed.toggled.connect(self._changed_toggled)
+        chooser.addWidget(self.show_changed)
+
         self.flip = QCheckBox("Rows count up from the south (TMS)")
         self.flip.setToolTip(
             "Shanghai numbers its tile rows from the bottom, so its archive "
@@ -429,6 +507,7 @@ class PreviewTab(QWidget):
     def _park_changed(self) -> None:
         if self._loading:
             return
+        self._keep_centre = None  # a different map; nothing to come back to
         park = self.park_combo.currentText()
         catalogue = self._catalogue()
         if catalogue is None or not park:
@@ -451,10 +530,27 @@ class PreviewTab(QWidget):
         self._loading = False
         self._version_changed()
 
+    def _remember_view(self):
+        """The tile under the middle of the window, to come back to."""
+        view = self.canvas.viewport()
+        return self.canvas.tile_point_at(view.width() // 2, view.height() // 2)
+
+    def _restore_view(self, centre) -> None:
+        if centre is None:
+            return
+        view = self.canvas.viewport()
+        self.canvas.focus_on_tile(
+            centre[0], centre[1], view.width() // 2, view.height() // 2
+        )
+
     @Slot()
     def _version_changed(self) -> None:
         if self._loading:
             return
+        # Stepping through versions to see what moved is the point of having
+        # them side by side; being thrown back to the whole map each time is
+        # the opposite of that.
+        self._keep_centre = self._remember_view()
         park, version = self.park_combo.currentText(), self.version_combo.currentText()
         catalogue = self._catalogue()
         if catalogue is None or not version:
@@ -488,10 +584,18 @@ class PreviewTab(QWidget):
         finally:
             catalogue.close()
 
+        # The level the eye was on, kept if the new version has it. Rebuilding
+        # the list otherwise drops back to the shallowest, which is the whole
+        # map again every time you step a version.
+        wanted = self.zoom_combo.currentData()
         self._loading = True
         self.zoom_combo.clear()
         for z in zooms:
             self.zoom_combo.addItem(str(z), z)
+        if wanted is not None:
+            found = self.zoom_combo.findData(wanted)
+            if found >= 0:
+                self.zoom_combo.setCurrentIndex(found)
         self._loading = False
         self._show()
 
@@ -513,45 +617,79 @@ class PreviewTab(QWidget):
         try:
             extent = catalogue.extent(park, version, mode, zoom)
             held = catalogue.count_tiles(park, version, mode, zoom)
+            changed = (catalogue.count_changed(park, version, mode, zoom)
+                       if self.show_changed.isChecked() else None)
         finally:
             catalogue.close()
 
         self.canvas.show_layer(self.root, park, version, mode, zoom, extent)
+        keep, self._keep_centre = getattr(self, "_keep_centre", None), None
+        self._restore_view(keep)
         if extent is None:
             self.status.setText(f"z{zoom} holds no tiles in {version}.")
             return
         min_x, max_x, min_y, max_y = extent
         across, down = max_x - min_x + 1, max_y - min_y + 1
-        self.status.setText(
-            f"z{zoom}: {held:,} tiles over {across} x {down}  "
-            f"(x {min_x}-{max_x}, y {min_y}-{max_y})"
-        )
+        line = (f"z{zoom}: {held:,} tiles over {across} x {down}  "
+                f"(x {min_x}-{max_x}, y {min_y}-{max_y})")
+        if changed is not None:
+            share = f" ({changed / held:.0%})" if held else ""
+            line += f"  ·  {changed:,} changed in this version{share}"
+        self.status.setText(line)
 
-    @Slot(int, object)
-    def _zoom_by(self, steps: int, at) -> None:
-        """Zoom a level, keeping whatever is under the pointer under it.
+    @Slot(float, object)
+    def _zoom_by(self, factor: float, at) -> None:
+        """Zoom by a factor, keeping whatever is under the pointer under it.
 
-        The tile coordinate below the cursor is read before the level
-        changes, scaled by the factor between the two levels -- a tile at z
-        is four at z+1 -- and put back under the same pixel afterwards. Zoom
-        anchored on the window's corner instead, and the thing you were
-        looking at slides away every time you turn the wheel.
+        The level only changes when stretching the current one stops being
+        the best way to draw the ground: below scale 1 the level above has
+        finer tiles for it, at scale 2 the level below does. In between, the
+        same tiles are simply drawn larger, which is what makes the wheel feel
+        like a map rather than a slide projector.
+
+        The anchoring is done in tile coordinates. A tile at z is exactly four
+        at z+1 whatever the extents are, where pixel space does not scale
+        tidily -- each zoom is measured separately and starts wherever its map
+        happens to start.
         """
+        canvas = self.canvas
         count = self.zoom_combo.count()
         if count == 0:
             return
-        index = self.zoom_combo.currentIndex()
-        target = max(0, min(count - 1, index + steps))
-        if target == index:
-            return
 
-        before = self.canvas.tile_point_at(at.x(), at.y())
-        factor = 2 ** (self.zoom_combo.itemData(target) - self.zoom_combo.itemData(index))
-        self.zoom_combo.setCurrentIndex(target)   # redraws at the new level
+        before = canvas.tile_point_at(at.x(), at.y())
+        index = self.zoom_combo.currentIndex()
+        scale = canvas.scale * factor
+
+        while scale >= 2.0 and index + 1 < count:
+            step = self.zoom_combo.itemData(index + 1) - self.zoom_combo.itemData(index)
+            scale /= 2 ** step
+            index += 1
+            if before is not None:
+                before = (before[0] * 2 ** step, before[1] * 2 ** step)
+        while scale < 1.0 and index > 0:
+            step = self.zoom_combo.itemData(index) - self.zoom_combo.itemData(index - 1)
+            scale *= 2 ** step
+            index -= 1
+            if before is not None:
+                before = (before[0] / 2 ** step, before[1] / 2 ** step)
+
+        scale = max(SCALE_FLOOR, min(SCALE_CEILING, scale))
+        if index != self.zoom_combo.currentIndex():
+            # Set first: changing the level repaints, and it should repaint at
+            # the size that keeps the ground where it was.
+            canvas.scale = scale
+            self.zoom_combo.setCurrentIndex(index)
+        else:
+            canvas.set_scale(scale)
+
         if before is not None:
-            self.canvas.focus_on_tile(
-                before[0] * factor, before[1] * factor, at.x(), at.y()
-            )
+            canvas.focus_on_tile(before[0], before[1], at.x(), at.y())
+
+    @Slot(bool)
+    def _changed_toggled(self, on: bool) -> None:
+        self.canvas.set_highlight_changed(on)
+        self._show()
 
     @Slot(bool)
     def _flip_changed(self, flip: bool) -> None:

@@ -388,3 +388,49 @@ def test_tokyos_two_maps_are_listed_separately(tmp_path):
         assert catalogue.zoom_levels("tdr", "2026", "nighttime") == [11]
     finally:
         catalogue.close()
+
+
+def test_what_a_version_changed_is_what_it_stores_itself(tmp_path):
+    """`stored_in = version` is the same test the writer used to decide
+    whether to write a file at all."""
+    write(tmp_path, "47", {(11, 0, 0): b"a", (11, 1, 0): b"b", (11, 2, 0): b"c"})
+    write(tmp_path, "105", {(11, 0, 0): b"a", (11, 1, 0): b"CHANGED", (11, 2, 0): b"c"})
+
+    catalogue = Catalogue(tmp_path)
+    try:
+        window = (0, 9, 0, 9)
+        assert catalogue.changed_in("wdw", "105", "", 11, *window) == {(1, 0)}
+        assert catalogue.count_changed("wdw", "105", "", 11) == 1
+        # The oldest has nothing behind it, so all of it counts as changed.
+        assert catalogue.changed_in("wdw", "47", "", 11, *window) == {
+            (0, 0), (1, 0), (2, 0)}
+        assert catalogue.count_changed("wdw", "47", "", 11) == 3
+    finally:
+        catalogue.close()
+
+
+def test_changed_tiles_are_looked_up_a_window_at_a_time(tmp_path):
+    tiles = {(11, x, 0): f"{x}".encode() for x in range(10)}
+    write(tmp_path, "47", tiles)
+    catalogue = Catalogue(tmp_path)
+    try:
+        assert catalogue.changed_in("wdw", "47", "", 11, 2, 4, 0, 0) == {
+            (2, 0), (3, 0), (4, 0)}
+    finally:
+        catalogue.close()
+
+
+def test_a_tile_taken_on_the_servers_word_did_not_change(tmp_path):
+    """A 304 means the bytes are an earlier version's, so it is not a change."""
+    from tilearc.library import TileRecord
+
+    write(tmp_path, "47", {(11, 0, 0): b"a"})
+    catalogue = Catalogue(tmp_path)
+    try:
+        catalogue.record(TileRecord(
+            "wdw", "105", "", 11, 0, 0, "sha-of-a", 1, "47",
+            "wdw/47/11/0/0.jpg", '"tag"', True))
+        catalogue.commit()
+        assert catalogue.changed_in("wdw", "105", "", 11, 0, 9, 0, 9) == set()
+    finally:
+        catalogue.close()
