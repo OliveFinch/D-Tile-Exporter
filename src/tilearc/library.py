@@ -42,7 +42,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -645,3 +645,136 @@ def human_saving(stats: Iterable[dict[str, Any]]) -> dict[str, int]:
         "storedBytes": total_stored,
         "savedBytes": total_logical - total_stored,
     }
+
+
+# ---------------------------------------------------------------------------
+# checking the tree against the catalogue
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class LibraryAudit:
+    """What is on disk, set against what the catalogue says should be.
+
+    Downloading versions out of order wastes nothing -- dedup is by content
+    hash, so each distinct (position, bytes) is stored once whatever the order
+    -- but an interrupted run can still leave litter. Catalogue rows are
+    committed in batches, so a run cut off between commits leaves tile files
+    nothing points at, and a write cut off mid-rename leaves a `.part`.
+    """
+
+    root: Path
+    files: int = 0
+    bytes: int = 0
+    #: On disk, with no catalogue row pointing at them.
+    orphans: list[Path] = field(default_factory=list)
+    orphan_bytes: int = 0
+    #: Half-written tiles from a run that stopped mid-rename.
+    partial: list[Path] = field(default_factory=list)
+    partial_bytes: int = 0
+    #: Catalogue rows whose file is not there. Nothing to delete; a warning.
+    missing: list[str] = field(default_factory=list)
+
+    @property
+    def reclaimable(self) -> int:
+        return self.orphan_bytes + self.partial_bytes
+
+    @property
+    def removable(self) -> int:
+        return len(self.orphans) + len(self.partial)
+
+    @property
+    def tidy(self) -> bool:
+        return not self.removable and not self.missing
+
+
+#: Files in a library tree that are not tiles and must never be swept up.
+def _skipped_names() -> set[str]:
+    return {
+        CATALOGUE_NAME, f"{CATALOGUE_NAME}-wal", f"{CATALOGUE_NAME}-shm",
+        f"{CATALOGUE_NAME}-journal", MANIFEST_NAME,
+    }
+
+
+def audit_library(root: Path, catalogue: Catalogue | None = None) -> LibraryAudit:
+    """Walk the tree and compare it with the catalogue.
+
+    Reads every filename but no tile contents, so the cost is one directory
+    walk rather than one of the archive.
+    """
+    import os
+
+    root = Path(root)
+    audit = LibraryAudit(root=root)
+    owned = catalogue is None
+    catalogue = catalogue or Catalogue(root)
+    try:
+        referenced = {
+            row["relpath"]
+            for row in catalogue.db.execute("SELECT DISTINCT relpath FROM tiles")
+        }
+    finally:
+        if owned:
+            catalogue.close()
+
+    skip = _skipped_names()
+    seen: set[str] = set()
+    for folder, _dirs, names in os.walk(root):
+        for name in names:
+            if name in skip:
+                continue
+            path = Path(folder) / name
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            audit.files += 1
+            audit.bytes += size
+            if name.endswith(".part"):
+                audit.partial.append(path)
+                audit.partial_bytes += size
+                continue
+            relpath = path.relative_to(root).as_posix()
+            if relpath in referenced:
+                seen.add(relpath)
+            else:
+                audit.orphans.append(path)
+                audit.orphan_bytes += size
+
+    audit.missing = sorted(referenced - seen)
+    return audit
+
+
+def tidy_library(audit: LibraryAudit) -> int:
+    """Delete the litter the audit found. Returns the bytes freed.
+
+    Only files nothing points at: every tile the catalogue knows about, and
+    every manifest, is left exactly where it is.
+    """
+    freed = 0
+    for path in list(audit.orphans) + list(audit.partial):
+        try:
+            size = path.stat().st_size
+            path.unlink()
+        except OSError:
+            continue
+        freed += size
+    return freed
+
+
+def compact_catalogue(root: Path) -> int:
+    """VACUUM the catalogue, returning the bytes it gave back.
+
+    Deleting rows leaves the file the size it was; this is what hands the
+    space back after a tidy-up or a dropped set of conditional records.
+    """
+    path = Path(root) / CATALOGUE_NAME
+    before = path.stat().st_size if path.is_file() else 0
+    catalogue = Catalogue(root)
+    try:
+        catalogue.db.commit()
+        catalogue.db.execute("VACUUM")
+    finally:
+        catalogue.close()
+    after = path.stat().st_size if path.is_file() else 0
+    return max(0, before - after)

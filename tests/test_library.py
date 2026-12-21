@@ -434,3 +434,78 @@ def test_a_tile_taken_on_the_servers_word_did_not_change(tmp_path):
         assert catalogue.changed_in("wdw", "105", "", 11, 0, 9, 0, 9) == set()
     finally:
         catalogue.close()
+
+
+# ---------------------------------------------------------------------------
+# checking the tree against the catalogue
+# ---------------------------------------------------------------------------
+
+
+def test_a_clean_library_has_nothing_to_tidy(tmp_path):
+    from tilearc.library import audit_library
+
+    write(tmp_path, "47", {(11, 0, 0): b"aaa", (11, 0, 1): b"bbb"})
+    audit = audit_library(tmp_path)
+
+    assert audit.tidy
+    assert audit.files == 2, "the manifest and the catalogue are not tiles"
+    assert audit.orphans == [] and audit.partial == [] and audit.missing == []
+
+
+def test_files_nothing_points_at_are_found_and_cleared(tmp_path):
+    """A run cut off between commits leaves tiles the catalogue never heard of."""
+    from tilearc.library import audit_library, tidy_library
+
+    write(tmp_path, "47", {(11, 0, 0): b"aaa"})
+    stray = tmp_path / "wdw" / "47" / "11" / "9" / "9.jpg"
+    stray.parent.mkdir(parents=True)
+    stray.write_bytes(b"x" * 500)
+    half = tmp_path / "wdw" / "47" / "11" / "0" / "1.jpg.part"
+    half.write_bytes(b"y" * 300)
+
+    audit = audit_library(tmp_path)
+    assert not audit.tidy
+    assert audit.orphans == [stray] and audit.orphan_bytes == 500
+    assert audit.partial == [half] and audit.partial_bytes == 300
+    assert audit.reclaimable == 800 and audit.removable == 2
+
+    assert tidy_library(audit) == 800
+    assert not stray.exists() and not half.exists()
+    # The tile the catalogue knows about is untouched.
+    assert (tmp_path / "wdw" / "47" / "11" / "0" / "0.jpg").read_bytes() == b"aaa"
+    assert audit_library(tmp_path).tidy
+
+
+def test_a_shared_tile_is_not_an_orphan_for_the_version_that_shares_it(tmp_path):
+    """105 stores nothing of its own; its folder is meant to be empty."""
+    from tilearc.library import audit_library
+
+    write(tmp_path, "47", {(11, 0, 0): b"same"})
+    write(tmp_path, "105", {(11, 0, 0): b"same"})
+    assert audit_library(tmp_path).tidy
+
+
+def test_a_tile_gone_from_disk_is_reported_not_deleted(tmp_path):
+    from tilearc.library import audit_library
+
+    write(tmp_path, "47", {(11, 0, 0): b"aaa", (11, 0, 1): b"bbb"})
+    (tmp_path / "wdw" / "47" / "11" / "0" / "0.jpg").unlink()
+
+    audit = audit_library(tmp_path)
+    assert audit.missing == ["wdw/47/11/0/0.jpg"]
+    assert audit.removable == 0, "there is nothing to delete; the archive is short"
+    assert not audit.tidy
+
+
+def test_vacuum_hands_back_what_deleting_rows_left_behind(tmp_path):
+    from tilearc.library import compact_catalogue
+
+    write(tmp_path, "47", {(11, x, 0): f"{x}".encode() * 200 for x in range(400)})
+    catalogue = Catalogue(tmp_path)
+    try:
+        catalogue.db.execute("DELETE FROM tiles")
+        catalogue.db.commit()
+    finally:
+        catalogue.close()
+
+    assert compact_catalogue(tmp_path) > 0

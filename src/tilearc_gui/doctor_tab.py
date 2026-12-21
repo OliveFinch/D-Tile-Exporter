@@ -34,6 +34,12 @@ from tilearc.doctor import check_park
 from tilearc.urls import build_source
 
 from .context import AppContext
+from .coverage import (
+    find_coverage_file,
+    is_all_rectangles,
+    measured_against,
+    stamp_measured_against,
+)
 from .formatting import severity_colour
 from .workers import run_async
 
@@ -282,6 +288,57 @@ class DoctorTab(QWidget):
             self.summary_label.setText("Measured: the config matches the server exactly.")
 
         self._show_result("\n".join(lines))
+        if not changed:
+            self._offer_to_record(park, version)
+
+    def _offer_to_record(self, park, version) -> None:
+        """A clean measurement is evidence the footprint still holds. Keep it.
+
+        The Download tab warns when the coverage file describes a different
+        version from the one being archived, and it has no way to know this
+        has just been checked. Nothing wrote it down, so it asked again every
+        time.
+
+        Only offered where the footprint is rectangles at every zoom. There,
+        the four edges per zoom this measures *are* the footprint. Where there
+        is an L or a notch the edges can match while the inside has moved, and
+        a clean measurement would not be the evidence it looks like.
+        """
+        path = find_coverage_file(getattr(self.context, "config_dir", None))
+        if path is None or not is_all_rectangles(path, park.park_id):
+            return
+        recorded = measured_against(path, park.park_id) or {}
+        if str(recorded.get("version")) == str(version.code):
+            return
+
+        was = recorded.get("label") or recorded.get("version") or "an older version"
+        answer = QMessageBox.question(
+            self,
+            "Record that this version was checked?",
+            f"{park.label}'s footprint is plain rectangles at every zoom, and "
+            f"they all still match the server for {version.display_label} "
+            f"({version.code}).\n\n"
+            f"The coverage file still says it was measured against {was}, so "
+            f"the Download tab warns about the difference every time you "
+            f"archive a newer version.\n\n"
+            f"Record {version.code} as what the footprint was confirmed "
+            f"against?\n\n{path}",
+            QMessageBox.Yes | QMessageBox.Cancel,
+            QMessageBox.Yes,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            stamp_measured_against(
+                path, park.park_id, version.code, version.label
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not update the coverage file", str(exc))
+            return
+        self.summary_label.setText(
+            f"Measured: the config matches, and {version.code} is recorded as "
+            f"the version the footprint was confirmed against."
+        )
 
     def _show_result(self, text: str) -> None:
         dialog = QDialog(self)

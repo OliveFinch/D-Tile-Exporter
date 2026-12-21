@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -27,7 +28,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tilearc.library import CATALOGUE_NAME, Catalogue, human_saving
+from tilearc.library import (
+    CATALOGUE_NAME,
+    Catalogue,
+    audit_library,
+    compact_catalogue,
+    human_saving,
+    tidy_library,
+)
 from tilearc.versiondate import version_date, version_sort_key
 
 from .formatting import human_bytes
@@ -88,6 +96,18 @@ class LibraryTab(QWidget):
 
         picker = QHBoxLayout()
         picker.addStretch(1)
+        self.check_button = QPushButton("Check files…")
+        self.check_button.setToolTip(
+            "Walks the tree and sets it against the catalogue: tile files "
+            "nothing points at, half-written ones from an interrupted run, "
+            "and rows whose file has gone.\n\n"
+            "Downloading versions out of order wastes nothing — dedup is by "
+            "content, so order cannot duplicate anything — but a run cut off "
+            "between commits can leave litter."
+        )
+        self.check_button.clicked.connect(self._check_files)
+        self.check_button.setEnabled(False)
+        picker.addWidget(self.check_button)
         self.refresh_button = QPushButton("Refresh")
         self.refresh_button.clicked.connect(self.reload)
         self.refresh_button.setEnabled(False)
@@ -154,7 +174,82 @@ class LibraryTab(QWidget):
     @Slot(object)
     def _library_changed(self, root) -> None:
         self.refresh_button.setEnabled(root is not None)
+        self.check_button.setEnabled(root is not None)
         self.reload()
+
+    @Slot()
+    def _check_files(self) -> None:
+        """Walk the tree against the catalogue, then offer to clear the litter."""
+        if self.root is None:
+            return
+        self.check_button.setEnabled(False)
+        self.summary.setText("Checking every file against the catalogue…")
+        root = self.root
+        run_async(
+            lambda: audit_library(root),
+            self._checked,
+            self._check_failed,
+        )
+
+    def _check_failed(self, message: str) -> None:
+        self.check_button.setEnabled(True)
+        self.summary.setText(f"<b>Could not check the files.</b> {message}")
+
+    def _checked(self, audit) -> None:
+        self.check_button.setEnabled(True)
+        held = f"{audit.files:,} files, {human_bytes(audit.bytes)}"
+
+        if audit.tidy:
+            self.summary.setText(
+                f"<b>Nothing to tidy.</b> {held}, every one of them accounted "
+                f"for by the catalogue."
+            )
+            return
+
+        lines = [f"{held}."]
+        if audit.orphans:
+            lines.append(
+                f"{len(audit.orphans):,} tile file(s) nothing points at "
+                f"({human_bytes(audit.orphan_bytes)})."
+            )
+        if audit.partial:
+            lines.append(
+                f"{len(audit.partial):,} half-written file(s) "
+                f"({human_bytes(audit.partial_bytes)})."
+            )
+        if audit.missing:
+            # Not litter and not deletable: the archive is short of these.
+            lines.append(
+                f"{len(audit.missing):,} tile(s) the catalogue holds are not on "
+                f"disk — re-download that version to replace them. First: "
+                f"{audit.missing[0]}"
+            )
+        self.summary.setText("<br>".join(lines))
+
+        if not audit.removable:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Clear what nothing points at?",
+            f"{audit.removable:,} file(s) totalling "
+            f"{human_bytes(audit.reclaimable)} are not referenced by the "
+            f"catalogue — left behind by a run that stopped before it could "
+            f"record them.\n\n"
+            f"Every tile the catalogue knows about is left exactly where it "
+            f"is. Delete the rest?",
+            QMessageBox.Yes | QMessageBox.Cancel,
+            QMessageBox.Cancel,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        freed = tidy_library(audit)
+        freed += compact_catalogue(self.root)
+        # No reload: everything removed was unreferenced, so not one number in
+        # the table above can have changed. Re-reading would only wipe this.
+        self.summary.setText(
+            f"<b>Tidied.</b> {human_bytes(freed)} given back from "
+            f"{audit.removable:,} file(s) and the catalogue."
+        )
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt's name
         if dropped_directory(event.mimeData()) is not None:

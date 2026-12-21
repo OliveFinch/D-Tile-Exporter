@@ -2371,3 +2371,171 @@ def test_the_changed_tiles_are_drawn_in_red(qapp, tmp_path):
     assert marked_changed.red() > plain_changed.red() + 20, "the changed tile reddens"
     assert marked_same.red() == pytest.approx(plain_same.red(), abs=2), (
         "and an unchanged one is left alone")
+
+
+# ---------------------------------------------------------------------------
+# recording that a version's footprint has been checked
+# ---------------------------------------------------------------------------
+
+
+def _coverage_file(tmp_path, park, version, shapes=("rectangle",)):
+    import json
+
+    zooms = {
+        str(11 + i): {"box": {"minX": 0, "maxX": 1, "minY": 0, "maxY": 1},
+                      "tiles": 4, "shape": shape}
+        for i, shape in enumerate(shapes)
+    }
+    path = tmp_path / "measured-coverage.json"
+    path.write_text(json.dumps({"maps": {park: {
+        "measuredAgainst": {"version": version, "label": "Jul '26 (Late)"},
+        "zooms": zooms,
+    }}}))
+    return path
+
+
+def test_only_a_rectangular_footprint_is_confirmed_by_its_edges(qapp, tmp_path):
+    """Measuring four edges per zoom IS the footprint — but only for a park
+    that is boxes all the way down."""
+    from tilearc_gui.coverage import is_all_rectangles
+
+    plain = _coverage_file(tmp_path, "wdw", "900014458", ("rectangle", "rectangle"))
+    assert is_all_rectangles(plain, "wdw")
+
+    notched = _coverage_file(tmp_path, "wdw", "900014458", ("rectangle", "irregular"))
+    assert not is_all_rectangles(notched, "wdw")
+
+    import json
+    payload = json.loads(notched.read_text())
+    payload["maps"]["wdw"]["zooms"]["12"] = {
+        "box": {"minX": 0, "maxX": 1, "minY": 0, "maxY": 1},
+        "tiles": 3, "runs": [[0, 0, 0, 1]]}
+    notched.write_text(json.dumps(payload))
+    assert not is_all_rectangles(notched, "wdw"), "runs mean the inside can move"
+
+
+def test_recording_a_check_rewrites_only_that_field(qapp, tmp_path):
+    import json
+
+    from tilearc_gui.coverage import measured_against, stamp_measured_against
+
+    path = _coverage_file(tmp_path, "wdw", "900014458")
+    before = json.loads(path.read_text())["maps"]["wdw"]["zooms"]
+
+    stamp_measured_against(path, "wdw", "979147807", "Nov '26")
+    after = json.loads(path.read_text())
+
+    assert measured_against(path, "wdw") == {
+        "version": "979147807", "label": "Nov '26"}
+    assert after["maps"]["wdw"]["zooms"] == before, "the footprints are untouched"
+    assert after["maps"]["wdw"]["confirmedBy"] == "bounds check"
+
+
+def test_a_clean_measurement_offers_to_record_itself(qapp, context, tmp_path, monkeypatch):
+    """The Download tab warned every time because nothing wrote this down."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from tilearc_gui import doctor_tab as module
+    from tilearc_gui.coverage import measured_against
+
+    path = _coverage_file(tmp_path, "wdw", "900014458")
+    monkeypatch.setattr(module, "find_coverage_file", lambda *_a, **_k: path)
+
+    tab = DoctorTab(context)
+    tab.reload_parks()
+    drain(qapp)
+
+    asked = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *args, **kwargs: (asked.append(args[2]), QMessageBox.Yes)[1],
+    )
+
+    park = type("P", (), {"park_id": "wdw", "label": "Walt Disney World"})()
+    version = type("V", (), {
+        "code": "979147807", "label": "Nov '26", "display_label": "Nov '26"})()
+    tab._offer_to_record(park, version)
+
+    assert asked and "979147807" in asked[0]
+    assert measured_against(path, "wdw")["version"] == "979147807"
+
+
+def test_nothing_is_offered_for_a_park_whose_shape_is_not_a_box(
+    qapp, context, tmp_path, monkeypatch
+):
+    from PySide6.QtWidgets import QMessageBox
+
+    from tilearc_gui import doctor_tab as module
+
+    path = _coverage_file(tmp_path, "hkdl", "51", ("irregular",))
+    monkeypatch.setattr(module, "find_coverage_file", lambda *_a, **_k: path)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("must not ask: the edges do not prove the inside")))
+
+    tab = DoctorTab(context)
+    park = type("P", (), {"park_id": "hkdl", "label": "Hong Kong"})()
+    version = type("V", (), {"code": "52", "label": "Dec", "display_label": "Dec"})()
+    tab._offer_to_record(park, version)
+
+
+def test_the_same_version_is_not_offered_twice(qapp, context, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from tilearc_gui import doctor_tab as module
+
+    path = _coverage_file(tmp_path, "wdw", "979147807")
+    monkeypatch.setattr(module, "find_coverage_file", lambda *_a, **_k: path)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("already recorded against this version")))
+
+    tab = DoctorTab(context)
+    park = type("P", (), {"park_id": "wdw", "label": "WDW"})()
+    version = type("V", (), {
+        "code": "979147807", "label": "Nov '26", "display_label": "Nov '26"})()
+    tab._offer_to_record(park, version)
+
+
+def test_the_missing_versions_are_named_not_just_counted(
+    qapp, context, tmp_path, monkeypatch
+):
+    """A count sends you diffing a ninety-eight entry dropdown by eye."""
+    from PySide6.QtWidgets import QMessageBox
+
+    tab = _gap_tab(qapp, context, tmp_path, "108")
+    asked = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *args, **kwargs: (asked.append(args[2]), QMessageBox.Cancel)[1],
+    )
+    tab._confirm_no_gap()
+
+    assert asked
+    # 47 and 105 are archived; 106 and 107 are the gap.
+    assert "106" in asked[0] and "107" in asked[0]
+    assert "Jul '18" in asked[0], "with the dates, so they can be found"
+
+
+def test_the_library_check_reports_and_offers_to_tidy(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    _library(tmp_path)
+    stray = tmp_path / "wdw" / "47" / "11" / "9" / "9.jpg"
+    stray.parent.mkdir(parents=True)
+    stray.write_bytes(b"z" * 1024)
+
+    tab = _library_tab(qapp, tmp_path)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    tab._check_files()
+    drain(qapp)
+
+    assert "Tidied" in tab.summary.text(), tab.summary.text()
+    assert not stray.exists()
+    assert (tmp_path / "wdw" / "47" / "11" / "0" / "0.jpg").exists()
+
+
+def test_a_clean_library_check_says_so(qapp, tmp_path):
+    _library(tmp_path)
+    tab = _library_tab(qapp, tmp_path)
+    tab._check_files()
+    drain(qapp)
+    assert "Nothing to tidy" in tab.summary.text(), tab.summary.text()

@@ -399,6 +399,19 @@ position rather than one per position per version, which is the difference
 between 575,490 rows and 53,520,570; within a position it is the catalogue that
 remembers which versions are already settled.
 
+**Check files…** walks the tree and sets it against the catalogue. Downloading
+versions out of order wastes nothing — dedup is by content, so no order can
+duplicate anything — but a run cut off between commits can leave litter:
+
+- **tile files nothing points at**, from a run that stopped before recording them
+- **half-written files**, from a write cut off mid-rename
+- **rows whose file has gone**, which are not litter but a hole in the archive;
+  it names them rather than offering to delete anything
+
+It reports first and asks before removing anything, and only ever removes what
+the catalogue does not reference. Afterwards it compacts the catalogue, which
+is what hands back the space that deleting rows leaves behind.
+
 **Parks with no version history.** DLP has no selectable servers — it is always
 "current". Filing every download of it under `current` would have each one
 overwrite the last, so those go into a folder named for the date instead:
@@ -486,6 +499,16 @@ ground at every zoom, and WDW does not — it crops as you zoom in, from about
 legitimate cropping, which is why the next button exists.
 
 ### Measure from server…
+
+If the measurement comes back clean and the park's footprint is **rectangles
+at every zoom**, it offers to record that version in `measured-coverage.json`
+as the one the footprint was confirmed against. That is what stops the
+Download tab warning about a version mismatch it has just checked.
+
+Only offered for a rectangular footprint, because four edges per zoom is all
+this measures. Where there is an L or a notch — Hong Kong, Disneyland — the
+edges can match while the inside has moved, so a clean measurement would not
+be the evidence it looks like, and the file is left alone.
 
 Stops guessing and asks. For each zoom it checks the four declared edges
 against the real tile server and walks outward or inward until it finds where
