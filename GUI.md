@@ -417,13 +417,27 @@ The archive drawn back into a map. Pick a park and a version, then move around
 it the way you would any map:
 
 - **Drag** with the left button to pan — the map follows the hand.
-- **Scroll** to zoom in and out. It zooms on the pointer, so whatever is under
-  the cursor stays under it; anchoring on the window's corner instead makes the
-  thing you were looking at slide away every turn of the wheel.
+- **Scroll** to zoom. Three notches of a mouse wheel make one zoom level, and
+  the steps between are drawn scaled rather than snapped, so a trackpad moves
+  it as smoothly as it was pushed. It zooms on the pointer: whatever is under
+  the cursor stays under it.
 - **Double-click** to zoom in a level.
 
 There are no scrollbars. The zoom dropdown still works for jumping straight to
 a level, and follows the wheel.
+
+**Changing version keeps your place.** Both the zoom level and the part of the
+map you are looking at survive, so you can step through versions and watch one
+corner change rather than being thrown back to the whole park each time. The
+level is kept whenever the next version has it; changing *park* starts afresh,
+there being nothing to come back to.
+
+**Highlight what changed in this version** outlines in red the tiles that
+version holds in its own folder — the ones whose imagery differs from every
+version archived before it. It is the same test the library used when deciding
+whether to write the file at all, so it is exactly what that update redrew. The
+status line counts them. The oldest version archived has nothing behind it, so
+all of it reads as changed; that is true rather than a fault.
 
 It reads the **catalogue**, not the folders, which is the only way this can
 work: a version's folder holds just the tiles that changed in it, so drawing
