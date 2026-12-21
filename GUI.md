@@ -189,6 +189,36 @@ optimistic setting costs you time instead of your access.
 The progress bar shows tiles done, bytes, throughput and time remaining, with a
 breakdown of downloaded / already there / no imagery / failed.
 
+**Asking instead of downloading.** Leave **Trust the server when it says a
+tile has not changed** ticked. The library already stores a tile only where
+its bytes differ from what it holds — but knowing they differ meant having
+them, so every version was downloaded in full to find out.
+
+With this on, each request carries the validator the server gave for that tile
+in a version already archived. If the tile has not changed the server answers
+*304 Not Modified* with no body, and it is filed as a copy of the one on disk
+without ever coming down the wire.
+
+Two things to be clear about:
+
+- **It is the same number of requests.** Only the bytes are saved. If your
+  *Max requests/second* is what is holding a run back — which it usually is —
+  this will not make it finish sooner. It helps where the connection is the
+  limit, and it always reduces what you pull down.
+- **A server that ignores the question costs you nothing.** The tile arrives
+  exactly as before. The log says which happened at the end of every run, so
+  you can tell "saved nothing" from "was never on".
+
+**If a server's word turns out to be wrong.** A tile confirmed this way is
+recorded with a hash nobody computed, pointing at a real file that opens
+perfectly — so a server answering *304* wrongly would fill the archive with
+tiles that were never on it, and nothing downstream would notice. Every 200th
+such reply is therefore checked by asking for the tile properly and comparing.
+If one ever disagrees the job stops at once and says so. **Re-check tiles the
+server called unchanged** is the way back: it drops exactly the records made on
+the server's word and asks for them again, keeping everything genuinely
+downloaded.
+
 **Formats.** *Library* is the one to use for archiving more than one version of
 a park — see the next section. *Folder of tiles* writes `{z}/{x}/{y}.jpg`
 exactly as the Disney servers lay them out. *Zip archive* packs that same

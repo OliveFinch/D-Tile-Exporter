@@ -95,6 +95,14 @@ CREATE TABLE IF NOT EXISTS tiles (
     stored_in  TEXT    NOT NULL,
     relpath    TEXT    NOT NULL,   -- from the library root
     fetched_at TEXT    NOT NULL,
+    -- The server's validator for this tile, kept so the NEXT version can ask
+    -- "still these bytes?" instead of downloading them again.
+    etag       TEXT,
+    -- 1 where the server answered 304 and we never saw the bytes: the sha256
+    -- above is the earlier version's, believed rather than computed. Worth
+    -- distinguishing, because believing a bad 304 is how an archive quietly
+    -- fills with wrong tiles.
+    conditional INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (park, version, mode, z, x, y)
 ) WITHOUT ROWID;
 
@@ -148,6 +156,8 @@ class TileRecord:
     bytes: int
     stored_in: str
     relpath: str
+    etag: str | None = None
+    conditional: bool = False
 
     @property
     def shared(self) -> bool:
@@ -170,11 +180,29 @@ class Catalogue:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript(_SCHEMA)
+        self._migrate()
         self.db.execute(
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('schemaVersion', ?)",
             (str(SCHEMA_VERSION),),
         )
         self.db.commit()
+
+    def _migrate(self) -> None:
+        """Add columns a library made by an earlier build does not have.
+
+        CREATE TABLE IF NOT EXISTS leaves an existing table exactly as it is,
+        so a column added to the schema above never reaches an archive that
+        already exists -- and the archives that matter here are the ones that
+        took weeks. Adding a nullable column is safe to repeat and safe to
+        skip, so this needs no version to hang itself on.
+        """
+        held = {row["name"] for row in self.db.execute("PRAGMA table_info(tiles)")}
+        if "etag" not in held:
+            self.db.execute("ALTER TABLE tiles ADD COLUMN etag TEXT")
+        if "conditional" not in held:
+            self.db.execute(
+                "ALTER TABLE tiles ADD COLUMN conditional INTEGER NOT NULL DEFAULT 0"
+            )
 
     # -- writing -----------------------------------------------------------
 
@@ -205,13 +233,36 @@ class Catalogue:
             (park, mode, z, x, y, sha256),
         ).fetchone()
 
+    def unchanged_candidate(
+        self, park: str, mode: str, z: int, x: int, y: int
+    ) -> sqlite3.Row | None:
+        """What to ask the next version with, and what a 304 would then mean.
+
+        Returns a row holding this tile's position in some version we have
+        already archived, with the validator the server gave for it. Sending
+        that validator and getting 304 back means "the same bytes", which can
+        be recorded without ever transferring them.
+
+        Prefers a row whose bytes are genuinely on disk over one that was
+        itself established by a 304, so that trust does not compound across a
+        chain of versions.
+        """
+        return self.db.execute(
+            "SELECT version, etag, sha256, bytes, stored_in, relpath FROM tiles "
+            "WHERE park=? AND mode=? AND z=? AND x=? AND y=? AND etag IS NOT NULL "
+            "ORDER BY conditional ASC, fetched_at DESC LIMIT 1",
+            (park, mode, z, x, y),
+        ).fetchone()
+
     def record(self, record: TileRecord) -> None:
         self.db.execute(
             "INSERT OR REPLACE INTO tiles "
-            "(park, version, mode, z, x, y, sha256, bytes, stored_in, relpath, fetched_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "(park, version, mode, z, x, y, sha256, bytes, stored_in, relpath, "
+            " fetched_at, etag, conditional) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (record.park, record.version, record.mode, record.z, record.x, record.y,
-             record.sha256, record.bytes, record.stored_in, record.relpath, utcnow()),
+             record.sha256, record.bytes, record.stored_in, record.relpath, utcnow(),
+             record.etag, 1 if record.conditional else 0),
         )
 
     def commit(self) -> None:
@@ -340,6 +391,21 @@ class Catalogue:
             )
         ]
 
+    def forget_conditional(self, park: str | None = None) -> int:
+        """Drop every tile that was recorded on a server's word alone.
+
+        The way back from a server whose "not modified" cannot be trusted.
+        Only those rows go: tiles actually downloaded, and the files on disk,
+        are untouched, so re-running asks for exactly what is in doubt.
+        """
+        if park:
+            cursor = self.db.execute(
+                "DELETE FROM tiles WHERE conditional = 1 AND park = ?", (park,))
+        else:
+            cursor = self.db.execute("DELETE FROM tiles WHERE conditional = 1")
+        self.db.commit()
+        return cursor.rowcount
+
     def close(self) -> None:
         self.db.commit()
         self.db.close()
@@ -397,6 +463,9 @@ class LibraryWriter(TileWriter):
         self.stored = 0
         self.shared = 0
         self.shared_bytes = 0
+        #: Tiles the server confirmed unchanged without sending them.
+        self.unchanged = 0
+        self.unchanged_bytes = 0
 
     def open(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -405,7 +474,10 @@ class LibraryWriter(TileWriter):
     def _relpath(self, z: int, x: int, y: int, mode: str, version: str) -> str:
         return f"{self.park}/{version}/{self.tile_relpath(z, x, y, mode)}"
 
-    def write_tile(self, z: int, x: int, y: int, mode: str, data: bytes) -> None:
+    def write_tile(
+        self, z: int, x: int, y: int, mode: str, data: bytes,
+        etag: str | None = None,
+    ) -> None:
         digest = hashlib.sha256(data).hexdigest()
         existing = self.catalogue.find_existing(self.park, mode, z, x, y, digest)
 
@@ -416,7 +488,7 @@ class LibraryWriter(TileWriter):
             # allowed to look sparse.
             self.catalogue.record(TileRecord(
                 self.park, self.version, mode, z, x, y, digest, len(data),
-                existing["stored_in"], existing["relpath"],
+                existing["stored_in"], existing["relpath"], etag,
             ))
             self.shared += 1
             self.shared_bytes += len(data)
@@ -434,7 +506,7 @@ class LibraryWriter(TileWriter):
             tmp.replace(path)
             self.catalogue.record(TileRecord(
                 self.park, self.version, mode, z, x, y, digest, len(data),
-                self.version, relpath,
+                self.version, relpath, etag,
             ))
             self.stored += 1
 
@@ -444,6 +516,40 @@ class LibraryWriter(TileWriter):
         if self._pending >= 500:
             self.catalogue.commit()
             self._pending = 0
+
+    def unchanged_candidate(self, z: int, x: int, y: int, mode: str):
+        """The row to ask the server about, or None if nothing holds this tile."""
+        return self.catalogue.unchanged_candidate(self.park, mode, z, x, y)
+
+    def write_unchanged(
+        self, z: int, x: int, y: int, mode: str, candidate, etag: str | None = None
+    ) -> int:
+        """Record a tile the server said has not changed, without fetching it.
+
+        `candidate` is the row whose validator was sent. A 304 against it
+        means these bytes are those bytes, so the tile is filed exactly as the
+        dedup path would have filed it -- same hash, same file -- except that
+        nothing came down the wire. Returns the bytes not transferred.
+
+        Marked `conditional`, because the hash here is believed rather than
+        computed, and the difference matters if a server ever lies.
+        """
+        self.catalogue.record(TileRecord(
+            self.park, self.version, mode, z, x, y,
+            candidate["sha256"], candidate["bytes"],
+            candidate["stored_in"], candidate["relpath"],
+            etag or candidate["etag"], True,
+        ))
+        self.shared += 1
+        self.shared_bytes += candidate["bytes"]
+        self.unchanged += 1
+        self.unchanged_bytes += candidate["bytes"]
+
+        self._pending += 1
+        if self._pending >= 500:
+            self.catalogue.commit()
+            self._pending = 0
+        return candidate["bytes"]
 
     def has_tile(self, z: int, x: int, y: int, mode: str) -> bool:
         return self.catalogue.has(self.park, self.version, mode, z, x, y)

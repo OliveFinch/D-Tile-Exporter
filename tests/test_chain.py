@@ -116,13 +116,14 @@ def _handler(served: list | None = None, fail: set | None = None):
     return handle
 
 
-def _run(tmp_path, plan=None, handler=None, served=None, **kwargs):
+def _run(tmp_path, plan=None, handler=None, served=None, options=None, **kwargs):
     plan = plan or _plan()
     request = ChainRequest(
         plan=plan,
         sources=_sources(plan),
         root=tmp_path,
-        options=DownloadOptions(concurrency=2, rps=0, retries=1, backoff_base=0.001),
+        options=options or DownloadOptions(
+            concurrency=2, rps=0, retries=1, backoff_base=0.001, conditional=False),
         **kwargs,
     )
     progress = Progress(plan.total_requests, enabled=False)
@@ -477,3 +478,159 @@ def test_a_library_that_already_holds_some_versions_does_not_look_empty(tmp_path
     # Every older version of every position was asked, and none aborted it.
     assert len(served) == plan.tiles_per_version * (len(plan.versions) - 3)
     assert outcome.result.skipped == plan.tiles_per_version * 3
+
+
+# ---------------------------------------------------------------------------
+# asking "still these bytes?" instead of downloading them again
+# ---------------------------------------------------------------------------
+
+
+def _etag(body: bytes) -> str:
+    """A content hash, which is what S3 and CloudFront serve for a plain
+    object -- and the reason this works across versions at all: two different
+    URLs holding identical bytes carry identical validators."""
+    import hashlib
+
+    return '"' + hashlib.md5(body).hexdigest() + '"'
+
+
+def _conditional_options(**kwargs):
+    base = dict(concurrency=1, rps=0, retries=1, backoff_base=0.001,
+                conditional=True, conditional_probe=0)
+    base.update(kwargs)
+    return DownloadOptions(**base)
+
+
+def _validating_cdn(served=None, lie=False, ignore=False):
+    """A CDN that honours If-None-Match. `lie` makes it answer 304 wrongly."""
+    def handle(request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.strip("/").split("/")
+        code, z, x, y = parts[0], int(parts[1]), int(parts[2]), int(parts[3].split(".")[0])
+        asked = request.headers.get("if-none-match")
+        if served is not None:
+            served.append((code, z, x, y, asked))
+        body = WORLD.get((z, x, y), {}).get(code)
+        if body is None:
+            return httpx.Response(404)
+        tag = _etag(body)
+        if asked and not ignore and (lie or asked == tag):
+            return httpx.Response(304, headers={"ETag": tag})
+        return httpx.Response(200, content=body, headers={"ETag": tag})
+
+    return handle
+
+
+def test_an_unchanged_tile_is_confirmed_without_being_downloaded(tmp_path):
+    served = []
+    outcome = _run(
+        tmp_path, handler=_validating_cdn(served), options=_conditional_options()
+    )
+
+    assert outcome.complete
+    # (11,0,0) is the same in all three versions: fetched once, then confirmed.
+    assert outcome.result.unchanged > 0
+    assert outcome.result.unchanged_bytes > 0
+    # The validator went out, carrying what an earlier version was given.
+    conditional = [row for row in served if row[4]]
+    assert conditional, "no If-None-Match was ever sent"
+
+
+def test_a_confirmed_tile_still_resolves_to_real_bytes(tmp_path):
+    """The saving is the transfer, not the archive: every version still has
+    every tile, pointing at the one copy on disk."""
+    _run(tmp_path, handler=_validating_cdn(), options=_conditional_options())
+
+    catalogue = Catalogue(tmp_path)
+    try:
+        paths = {v: catalogue.resolve("test", v, 11, 0, 0) for v in VERSIONS}
+    finally:
+        catalogue.close()
+
+    assert all(p is not None for p in paths.values())
+    assert len({str(p) for p in paths.values()}) == 1
+    assert paths["3"].read_bytes() == b"steady"
+
+
+def test_a_changed_tile_is_still_downloaded(tmp_path):
+    """304 only for what matches; a real change must come down the wire."""
+    _run(tmp_path, handler=_validating_cdn(), options=_conditional_options())
+
+    catalogue = Catalogue(tmp_path)
+    try:
+        later = catalogue.resolve("test", "3", 11, 0, 1)
+        row = catalogue.db.execute(
+            "SELECT conditional FROM tiles WHERE park='test' AND version='3' "
+            "AND z=11 AND x=0 AND y=1").fetchone()
+    finally:
+        catalogue.close()
+
+    assert later.read_bytes() == b"LATER"
+    assert row["conditional"] == 0, "a changed tile was never confirmed by 304"
+
+
+def test_a_server_that_ignores_the_question_still_works(tmp_path):
+    """Most of the value here is that it cannot make anything worse."""
+    outcome = _run(
+        tmp_path, handler=_validating_cdn(ignore=True), options=_conditional_options()
+    )
+
+    assert outcome.complete
+    assert outcome.result.unchanged == 0
+    catalogue = Catalogue(tmp_path)
+    try:
+        assert catalogue.resolve("test", "3", 11, 0, 0).read_bytes() == b"steady"
+        believed = catalogue.db.execute(
+            "SELECT COUNT(*) AS n FROM tiles WHERE conditional = 1").fetchone()
+    finally:
+        catalogue.close()
+    assert believed["n"] == 0
+
+
+def test_nothing_is_asked_conditionally_when_switched_off(tmp_path):
+    served = []
+    _run(tmp_path, handler=_validating_cdn(served),
+         options=_conditional_options(conditional=False))
+    assert all(asked is None for *_rest, asked in served)
+
+
+def test_a_server_that_lies_about_not_modified_is_caught(tmp_path):
+    """The whole reason the check exists.
+
+    A wrong 304 files a tile that was never on the server, with a hash nobody
+    computed, pointing at a file that opens perfectly. Nothing downstream
+    would ever notice, so this has to be caught here.
+    """
+    outcome = _run(
+        tmp_path,
+        handler=_validating_cdn(lie=True),
+        options=_conditional_options(conditional_probe=1),
+    )
+
+    assert outcome.stopped_early
+    assert outcome.error is not None
+    message = str(outcome.error)
+    assert "not modified" in message
+    assert "different bytes" in message
+    assert "suspect" in message
+
+
+def test_the_believed_tiles_can_be_dropped_and_asked_for_again(tmp_path):
+    """The way back, once a server's word turns out to be worthless."""
+    _run(tmp_path, handler=_validating_cdn(), options=_conditional_options())
+
+    catalogue = Catalogue(tmp_path)
+    try:
+        before = catalogue.db.execute(
+            "SELECT COUNT(*) AS n FROM tiles WHERE conditional = 1").fetchone()["n"]
+        downloaded = catalogue.db.execute(
+            "SELECT COUNT(*) AS n FROM tiles WHERE conditional = 0").fetchone()["n"]
+        dropped = catalogue.forget_conditional("test")
+        after = catalogue.db.execute(
+            "SELECT COUNT(*) AS n FROM tiles WHERE conditional = 1").fetchone()["n"]
+        kept = catalogue.db.execute(
+            "SELECT COUNT(*) AS n FROM tiles WHERE conditional = 0").fetchone()["n"]
+    finally:
+        catalogue.close()
+
+    assert before > 0 and dropped == before and after == 0
+    assert kept == downloaded, "tiles actually downloaded are untouched"

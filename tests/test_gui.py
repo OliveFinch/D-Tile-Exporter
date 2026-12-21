@@ -1659,7 +1659,8 @@ def test_a_stopped_chain_says_why(qapp, context, tmp_path):
         error=TilearcError("25 tile positions in a row were absent from all "
                            "67 versions. Open this: https://cdn.test/1/2/3.jpg"),
         coordinates_done=0,
-        result=SimpleNamespace(fetched=0, missing=219, failed=0),
+        result=SimpleNamespace(fetched=0, missing=219, failed=0,
+                               unchanged=0, unchanged_bytes=0),
         manifest={"bytesSavedBySharing": 0},
         root=tmp_path,
     )
@@ -1936,3 +1937,91 @@ def test_a_finished_download_opens_in_the_preview_too(qapp, context, monkeypatch
     monkeypatch.setattr(window.preview_tab, "set_root", lambda root: seen.append(root))
     window.download_tab.library_written.emit("/somewhere")
     assert seen == ["/somewhere"]
+
+
+# ---------------------------------------------------------------------------
+# asking the server whether a tile changed, instead of downloading it
+# ---------------------------------------------------------------------------
+
+
+def test_conditional_requests_are_on_and_reach_the_job(qapp, context, tmp_path):
+    tab = DownloadTab(context)
+    tab.reload_parks()
+    drain(qapp)
+    select(tab.park_combo, "wdw")
+    drain(qapp)
+
+    assert tab.conditional.isChecked(), "a saving with no downside should be on"
+    assert not tab.recheck_unchanged.isChecked(), "recovery is not the default"
+
+
+def test_the_saving_is_reported_either_way(qapp, context, tmp_path):
+    """A server that ignores the question leaves this at zero, and without
+    the number there is no telling that from the feature being off."""
+    from types import SimpleNamespace
+
+    tab = DownloadTab(context)
+    tab.conditional.setChecked(True)
+
+    tab._note_unchanged(SimpleNamespace(unchanged=1200, unchanged_bytes=30_000_000))
+    assert "1,200 tiles were confirmed unchanged" in tab.log.toPlainText()
+    assert "MB not transferred" in tab.log.toPlainText()
+
+    tab.log.clear()
+    tab._note_unchanged(SimpleNamespace(unchanged=0, unchanged_bytes=0))
+    assert "does not answer conditional requests" in tab.log.toPlainText()
+
+    tab.log.clear()
+    tab.conditional.setChecked(False)
+    tab._note_unchanged(SimpleNamespace(unchanged=0, unchanged_bytes=0))
+    assert tab.log.toPlainText() == "", "say nothing when it was never asked"
+
+
+def test_rechecking_drops_only_the_believed_tiles(qapp, context, tmp_path):
+    """The way back from a server whose 304 cannot be trusted."""
+    from tilearc.library import Catalogue, TileRecord
+
+    _library(tmp_path)
+    catalogue = Catalogue(tmp_path)
+    try:
+        catalogue.record(TileRecord(
+            "wdw", "106", "", 11, 0, 0, "deadbeef", 99, "47",
+            "wdw/47/11/0/0.jpg", '"tag"', True))
+        catalogue.commit()
+    finally:
+        catalogue.close()
+
+    tab = DownloadTab(context)
+    tab.reload_parks()
+    drain(qapp)
+    select(tab.park_combo, "wdw")
+    drain(qapp)
+    _select_format(tab, "library")
+    tab._set_destination(tmp_path)
+
+    assert tab._drop_believed_tiles() == 0, "not until it is asked for"
+    tab.recheck_unchanged.setChecked(True)
+    assert tab._drop_believed_tiles() == 1
+
+    catalogue = Catalogue(tmp_path)
+    try:
+        left = catalogue.db.execute(
+            "SELECT COUNT(*) AS n FROM tiles WHERE conditional = 1").fetchone()["n"]
+        downloaded = catalogue.db.execute(
+            "SELECT COUNT(*) AS n FROM tiles WHERE conditional = 0").fetchone()["n"]
+    finally:
+        catalogue.close()
+    assert left == 0
+    assert downloaded == 4, "the real tiles of 47 and 105 are untouched"
+
+
+def test_rechecking_does_nothing_without_a_library(qapp, context, tmp_path):
+    tab = DownloadTab(context)
+    tab.reload_parks()
+    drain(qapp)
+    select(tab.park_combo, "wdw")
+    drain(qapp)
+    tab.recheck_unchanged.setChecked(True)
+    _select_format(tab, "zip")
+    tab._set_destination(tmp_path)
+    assert tab._drop_believed_tiles() == 0
