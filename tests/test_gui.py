@@ -2581,3 +2581,34 @@ def test_a_retired_version_in_the_gap_says_where_to_find_it(
     tab._confirm_no_gap()
     assert asked and "Show retired" not in asked[0], (
         "no need to say it once they are on screen")
+
+
+def test_the_stop_button_escalates_on_a_second_press(qapp, context, tmp_path):
+    """Disabling it after one press left nothing to press while waiting."""
+    tab = DownloadTab(context)
+    calls = []
+    tab._worker = type("W", (), {"stop": lambda self: calls.append(1)})()
+    tab.stop_button.setEnabled(True)         # as a running job leaves it
+
+    tab._stop()
+    assert tab._stopping
+    assert tab.stop_button.text() == "Force stop"
+    assert tab.stop_button.isEnabled(), "there has to be something left to press"
+    assert "Press again" in tab.log.toPlainText()
+
+    tab._stop()
+    assert not tab.stop_button.isEnabled()
+    assert "abandoning" in tab.log.toPlainText()
+    assert len(calls) == 2, "both presses reach the downloader"
+
+
+def test_the_stop_button_resets_for_the_next_job(qapp, context):
+    tab = DownloadTab(context)
+    tab._worker = type("W", (), {"stop": lambda self: None})()
+    tab._stop()
+    assert tab.stop_button.text() == "Force stop"
+
+    tab._worker = None
+    tab._teardown()
+    assert tab.stop_button.text() == "Stop"
+    assert not tab._stopping

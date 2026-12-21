@@ -59,6 +59,15 @@ class DownloadOptions:
     backoff_max: float = 60.0
     #: Abort after this many consecutive retryable failures across all workers.
     error_streak_limit: int = 50
+    #: Abort after this many tiles fail outright with nothing yet downloaded.
+    #: Much lower than the streak limit because "not one tile has ever
+    #: arrived" is a different thing from "it is going badly": a version the
+    #: server no longer serves looks exactly like this, and each failure has
+    #: already cost its retries. 0 disables.
+    early_failure_limit: int = 10
+    #: After a stop is asked for, how long to let workers put down what they
+    #: are holding before their requests are cancelled outright.
+    stop_grace: float = 8.0
     #: Abort if the first N responses are all "missing" (see _check_all_missing).
     all_missing_probe: int = 200
     #: For a chain: abort if this many whole tile positions come back absent
@@ -131,6 +140,11 @@ class Downloader:
         self.result = DownloadResult()
         self._headers: dict[str, dict[str, str]] = {}
         self._stop = asyncio.Event()
+        #: Set by a second stop: the polite wait is not working, take it.
+        self._hard_stop = asyncio.Event()
+        #: Tiles that failed for a reason other than the server asking us to
+        #: slow down. A 429 means "later"; a timeout means "nothing here".
+        self._dead_failures = 0
         self._abort_reason: BaseException | None = None
         self._error_streak = 0
         self._seen = 0
@@ -250,6 +264,34 @@ class Downloader:
         else:
             error = TilearcError(hint)
         self._abort(error)
+
+    def _check_all_failing(self) -> None:
+        """Catch "every request fails" without waiting out the streak limit.
+
+        `_check_all_missing` covers a server that answers "no tile here" to
+        everything. This covers one that does not answer at all: a version the
+        server has stopped serving times out rather than 404s, so nothing is
+        ever classified missing and that check never fires. Meanwhile each
+        failure has already cost its full set of retries, so the streak limit
+        is a very long way off.
+        """
+        limit = self.options.early_failure_limit
+        if limit <= 0 or self._had_success or self._dead_failures < limit:
+            return
+        source = next(iter(self.sources.values()))
+        self._abort(TilearcError(
+            f"{self._dead_failures} tiles failed outright and not one has "
+            f"downloaded. The server is not answering for this version.\n"
+            f"  A version the park has retired is the usual reason -- it stays "
+            f"in the list long after its tiles stop being served.\n"
+            f"  Try this in a browser; if it does not load, the version is "
+            f"gone and there is nothing here to archive:\n"
+            f"    {source.url(*self._first_coordinate())}"
+        ))
+
+    def _first_coordinate(self) -> tuple[int, int, int]:
+        zoom = self.plan.zooms[0]
+        return zoom.zoom, zoom.bounds.min_x, zoom.bounds.min_y
 
     async def _verify_missing_run(self, client: httpx.AsyncClient, limiter) -> None:
         """Check that a long run of "missing" really is missing.
@@ -478,10 +520,15 @@ class Downloader:
 
             if attempts > self.options.retries:
                 self._error_streak += 1
+                # Push-back is not absence: a server saying "slow down" is
+                # answering, and the rate limiter is already easing off.
+                if status not in PUSHBACK_STATUSES:
+                    self._dead_failures += 1
                 self._note_failed(z, x, y, mode, version, attempts)
                 self.result.failed += 1
                 self.progress.update(failed=1)
                 self.log(f"giving up on {z}/{x}/{y} after {attempts} attempts ({last_error})")
+                self._check_all_failing()
                 if self._error_streak >= self.options.error_streak_limit:
                     self._abort(
                         TilearcError(
@@ -512,6 +559,38 @@ class Downloader:
         # into a thundering herd after a 429.
         window = min(self.options.backoff_base * (2 ** (attempts - 1)), self.options.backoff_max)
         return random.uniform(window / 2, window)
+
+    async def _wind_down(self, running: asyncio.Future) -> None:
+        """Wait for the pool — but not indefinitely once a stop is asked for.
+
+        A worker only notices a stop between tiles. The request it is already
+        on cannot be interrupted politely: it has to time out, and with a
+        thirty-second timeout and retries behind it that is minutes. Waiting
+        it out is not what "stopping" means to whoever pressed the button.
+
+        So: wait for the run, and if a stop arrives first, give the workers a
+        few seconds to put down what they are holding and then cancel the
+        rest. Pressing stop again skips even that wait.
+        """
+        stopped = asyncio.ensure_future(self._stop.wait())
+        hard = asyncio.ensure_future(self._hard_stop.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                {running, stopped}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if running in done:
+                await running
+                return
+            await asyncio.wait(
+                {running, hard},
+                timeout=max(0.0, self.options.stop_grace),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (stopped, hard):
+                task.cancel()
+            # Whatever is left is abandoned by the caller's `finally`, which
+            # cancels the workers and closes the client under them.
 
     # -- pool --------------------------------------------------------------
 
@@ -556,9 +635,9 @@ class Downloader:
         self._install_signal_handler()
         workers = [asyncio.create_task(worker()) for _ in range(options.concurrency)]
         feed = asyncio.create_task(feeder())
+        running = asyncio.ensure_future(asyncio.gather(feed, *workers))
         try:
-            await feed
-            await asyncio.gather(*workers)
+            await self._wind_down(running)
         except asyncio.CancelledError:  # pragma: no cover - defensive
             self.result.interrupted = True
             raise
@@ -593,6 +672,12 @@ class Downloader:
         GUI's Stop button reaches it.
         """
         if self._stop.is_set():
+            # Asked twice. They have already waited through the polite one,
+            # and a request in flight cannot be interrupted politely: it is on
+            # a timeout that has to expire. So abandon it.
+            if not self._hard_stop.is_set():
+                self._hard_stop.set()
+                self.log("Stopping now — abandoning the requests still in flight.")
             return
         self.result.interrupted = True
         self._stop.set()

@@ -91,6 +91,8 @@ class DownloadTab(QWidget):
         #: about to be downloaded, which changes what the whole job means.
         self.measured_against: dict | None = None
 
+        #: True once a stop has been asked for, so a second press escalates.
+        self._stopping = False
         self._thread: QThread | None = None
         self._worker: DownloadWorker | None = None
         # Bumped on every load so a slow reply from a source the user has
@@ -1361,10 +1363,26 @@ class DownloadTab(QWidget):
 
     @Slot()
     def _stop(self) -> None:
-        if self._worker is not None:
+        """First press asks; second press takes.
+
+        A worker only notices a stop between tiles, and the request it is
+        already on has to time out — thirty seconds, with retries behind it.
+        Disabling the button after one press left no way to say "no, now",
+        and nothing to press while waiting.
+        """
+        if self._worker is None:
+            return
+        if self._stopping:
             self.stop_button.setEnabled(False)
-            self._note("Stopping — finishing the tiles already in flight…")
-            self._worker.stop()
+            self._note("Stopping now — abandoning the requests still in flight.")
+        else:
+            self._stopping = True
+            self.stop_button.setText("Force stop")
+            self._note(
+                "Stopping — finishing the tiles already in flight. "
+                "Press again to abandon them."
+            )
+        self._worker.stop()
 
     @Slot(dict)
     def _on_progress(self, snapshot: dict) -> None:
@@ -1436,6 +1454,8 @@ class DownloadTab(QWidget):
         self._teardown()
 
     def _teardown(self) -> None:
+        self._stopping = False
+        self.stop_button.setText("Stop")
         if self._thread is not None:
             self._thread.quit()
             self._thread.wait(5000)
