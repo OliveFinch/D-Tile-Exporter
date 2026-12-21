@@ -2539,3 +2539,45 @@ def test_a_clean_library_check_says_so(qapp, tmp_path):
     tab._check_files()
     drain(qapp)
     assert "Nothing to tidy" in tab.summary.text(), tab.summary.text()
+
+
+def test_a_retired_version_in_the_gap_says_where_to_find_it(
+    qapp, context, tmp_path, monkeypatch
+):
+    """136 and 146 are retired, so the Version list hides them. Naming one
+    without saying so sends you hunting for something not on screen."""
+    from PySide6.QtWidgets import QMessageBox
+
+    _library(tmp_path)
+    tab = DownloadTab(context)
+    tab.reload_parks()
+    drain(qapp)
+    select(tab.park_combo, "wdw")
+    drain(qapp)
+    _select_format(tab, "library")
+    tab._set_destination(tmp_path)
+    select(tab.version_combo, "147")         # retired hidden, as by default
+    drain(qapp)
+
+    asked = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *args, **kwargs: (asked.append(args[2]), QMessageBox.Cancel)[1],
+    )
+    tab._confirm_no_gap()
+
+    assert asked, "a gap of ninety versions must be raised"
+    assert "146" in asked[0], "the retired one just before 147"
+    assert "· retired" in asked[0], "marked, so it is not hunted for in vain"
+    assert "2 of the missing versions are retired" in asked[0], (
+        "counted across all of them, not just the ten shown")
+    assert "Show retired" in asked[0], "and say how to reach them"
+
+    # Ticking the box rebuilds the list, so the version has to be picked again.
+    asked.clear()
+    tab.inactive_check.setChecked(True)
+    drain(qapp)
+    select(tab.version_combo, "147")
+    tab._confirm_no_gap()
+    assert asked and "Show retired" not in asked[0], (
+        "no need to say it once they are on screen")

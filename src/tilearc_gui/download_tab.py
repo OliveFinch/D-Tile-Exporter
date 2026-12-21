@@ -1247,9 +1247,31 @@ class DownloadTab(QWidget):
 
         # Named, not just counted: a count sends you diffing the Library tab
         # against a ninety-eight entry dropdown by eye.
-        shown = ", ".join(f"{labels[v]} ({v})" for v in missing[:10])
+        retired = {v.code for v in self._all_versions if not v.active}
+        hidden = [v for v in missing if v in retired]
+        # Retired ones first. When the list has to be cut short, those are the
+        # ones worth keeping: they are the ones the Version list will not show,
+        # so they are the ones that send you hunting for something that is not
+        # there. Each group stays in publication order.
+        ordered = hidden + [v for v in missing if v not in retired]
+        shown = ", ".join(
+            f"{labels[v]} ({v})" + ("  · retired" if v in retired else "")
+            for v in ordered[:10]
+        )
         if len(missing) > 10:
             shown += f", and {len(missing) - 10} more"
+
+        # The gap check looks at every version the park has ever published,
+        # because a retired one is exactly what archiving exists to preserve.
+        # The Version list hides them, so naming one without saying this sends
+        # you hunting for something that is not on screen.
+        aside = ""
+        if hidden and not self.inactive_check.isChecked():
+            aside = (
+                f"\n\n{len(hidden)} of the missing versions are retired, and "
+                f"the Version list hides those — tick “Show retired” to pick "
+                f"them."
+            )
 
         answer = QMessageBox.question(
             self,
@@ -1257,7 +1279,7 @@ class DownloadTab(QWidget):
             f"{lead}\n\n"
             f"{len(missing)} of the {len(earlier)} versions published before "
             f"{labels.get(code, code)} ({code}) have not been archived here:\n\n"
-            f"    {shown}\n\n"
+            f"    {shown}{aside}\n\n"
             f"A library keeps a tile only where it differs from what it already "
             f"holds, so a version's folder reads as what that update changed. "
             f"With the ones in between missing, this version is compared against "

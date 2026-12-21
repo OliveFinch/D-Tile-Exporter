@@ -249,6 +249,11 @@ this update changed*. That is only true if the update before it is there. If
 you pick a version whose predecessors are missing from the library, the app
 says which ones and how many, and names the one published immediately before.
 
+The missing versions are named, with their dates. **Retired versions are
+marked and listed first**: the Version list hides those unless *Show retired*
+is ticked, so they are the ones that otherwise send you hunting for something
+that is not on screen. WDW has two of them — `136` and `146`.
+
 Nothing is lost either way — no bytes are stored twice, and downloading the
 missing versions later still stores only their own differences — but with gaps
 the folders stop being a history: a version is then the difference from
