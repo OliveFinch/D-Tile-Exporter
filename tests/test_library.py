@@ -314,3 +314,77 @@ def test_each_library_job_gets_its_own_resume_state(tmp_path):
     assert len(paths) == 3, f"jobs share a state file: {paths}"
     assert "wdw" in str(wdw.resolved_state_path())
     assert "2026-07-26" in str(dlp.resolved_state_path())
+
+
+# ---------------------------------------------------------------------------
+# browsing what is held, for the preview
+# ---------------------------------------------------------------------------
+
+
+def test_the_catalogue_can_list_what_it_holds(tmp_path):
+    write(tmp_path, "47", {(11, 0, 0): b"a", (11, 1, 0): b"b", (12, 4, 4): b"c"})
+    write(tmp_path, "105", {(11, 0, 0): b"a", (11, 1, 0): b"CHANGED"})
+    write(tmp_path, "9", {(11, 0, 0): b"x"}, park_id="dlr")
+
+    catalogue = Catalogue(tmp_path)
+    try:
+        assert catalogue.parks() == ["dlr", "wdw"]
+        assert catalogue.zoom_levels("wdw", "47") == [11, 12]
+        assert catalogue.zoom_levels("wdw", "105") == [11]
+        assert catalogue.modes("wdw", "47") == [""]
+    finally:
+        catalogue.close()
+
+
+def test_the_extent_of_a_zoom_bounds_the_view(tmp_path):
+    write(tmp_path, "47", {
+        (11, 5, 9): b"a", (11, 7, 9): b"b", (11, 5, 12): b"c",
+    })
+    catalogue = Catalogue(tmp_path)
+    try:
+        assert catalogue.extent("wdw", "47", "", 11) == (5, 7, 9, 12)
+        assert catalogue.extent("wdw", "47", "", 19) is None
+        assert catalogue.extent("wdw", "nope", "", 11) is None
+    finally:
+        catalogue.close()
+
+
+def test_only_the_tiles_in_the_window_come_back(tmp_path):
+    """A zoom can hold 344,064 tiles; a preview must never ask for them all."""
+    tiles = {(11, x, y): f"{x}-{y}".encode() for x in range(10) for y in range(10)}
+    write(tmp_path, "47", tiles)
+
+    catalogue = Catalogue(tmp_path)
+    try:
+        window = catalogue.tiles_in("wdw", "47", "", 11, 2, 3, 5, 6)
+        assert {(x, y) for x, y, _ in window} == {(2, 5), (2, 6), (3, 5), (3, 6)}
+        assert len(catalogue.tiles_in("wdw", "47", "", 11, 0, 9, 0, 9)) == 100
+    finally:
+        catalogue.close()
+
+
+def test_a_window_gives_the_path_the_bytes_are_really_at(tmp_path):
+    """The whole point of the library: 105's tile lives in 47's folder."""
+    write(tmp_path, "47", {(11, 0, 0): b"same"})
+    write(tmp_path, "105", {(11, 0, 0): b"same"})
+
+    catalogue = Catalogue(tmp_path)
+    try:
+        (_x, _y, relpath), = catalogue.tiles_in("wdw", "105", "", 11, 0, 0, 0, 0)
+    finally:
+        catalogue.close()
+
+    assert relpath.replace("\\", "/").startswith("wdw/47/")
+    assert (tmp_path / relpath).read_bytes() == b"same"
+
+
+def test_tokyos_two_maps_are_listed_separately(tmp_path):
+    write(tmp_path, "2026", {(11, 0, 0): b"day"}, park_id="tdr", mode="daytime")
+    write(tmp_path, "2026", {(11, 0, 0): b"night"}, park_id="tdr", mode="nighttime")
+
+    catalogue = Catalogue(tmp_path)
+    try:
+        assert catalogue.modes("tdr", "2026") == ["daytime", "nighttime"]
+        assert catalogue.zoom_levels("tdr", "2026", "nighttime") == [11]
+    finally:
+        catalogue.close()

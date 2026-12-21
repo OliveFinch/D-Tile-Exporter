@@ -286,6 +286,60 @@ class Catalogue:
         )
         return [dict(row) for row in rows]
 
+    # -- browsing what is held ---------------------------------------------
+    # Enough to draw the archive as a map without loading it. A zoom level can
+    # hold 344,064 tiles, so nothing here returns a whole one: the extent sets
+    # the scroll range and `tiles_in` fetches only what is on screen.
+
+    def parks(self) -> list[str]:
+        return [r["park"] for r in self.db.execute(
+            "SELECT DISTINCT park FROM tiles ORDER BY park")]
+
+    def modes(self, park: str, version: str) -> list[str]:
+        """The modes archived for this version. Tokyo has two; everything else
+        has the one empty mode."""
+        return [r["mode"] for r in self.db.execute(
+            "SELECT DISTINCT mode FROM tiles WHERE park=? AND version=? ORDER BY mode",
+            (park, version))]
+
+    def zoom_levels(self, park: str, version: str, mode: str = "") -> list[int]:
+        return [r["z"] for r in self.db.execute(
+            "SELECT DISTINCT z FROM tiles WHERE park=? AND version=? AND mode=? "
+            "ORDER BY z", (park, version, mode))]
+
+    def extent(
+        self, park: str, version: str, mode: str, z: int
+    ) -> tuple[int, int, int, int] | None:
+        """``(minX, maxX, minY, maxY)`` of this zoom, or None if it holds none."""
+        row = self.db.execute(
+            "SELECT MIN(x) AS min_x, MAX(x) AS max_x, MIN(y) AS min_y, MAX(y) AS max_y "
+            "FROM tiles WHERE park=? AND version=? AND mode=? AND z=?",
+            (park, version, mode, z),
+        ).fetchone()
+        if row is None or row["min_x"] is None:
+            return None
+        return row["min_x"], row["max_x"], row["min_y"], row["max_y"]
+
+    def tiles_in(
+        self, park: str, version: str, mode: str, z: int,
+        x_from: int, x_to: int, y_from: int, y_to: int,
+    ) -> list[tuple[int, int, str]]:
+        """``(x, y, relpath)`` for the tiles in a rectangle of one zoom.
+
+        relpath is where the bytes actually are, which for most tiles is some
+        earlier version's folder -- that is the whole point of the library,
+        and it means a reader never has to know which.
+        """
+        return [
+            (r["x"], r["y"], r["relpath"])
+            for r in self.db.execute(
+                "SELECT x, y, relpath FROM tiles "
+                "WHERE park=? AND version=? AND mode=? AND z=? "
+                "AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?",
+                (park, version, mode, z, x_from, x_to, y_from, y_to),
+            )
+        ]
+
     def close(self) -> None:
         self.db.commit()
         self.db.close()

@@ -1,7 +1,7 @@
 # Park Tile Archiver — the desktop app
 
-A window with four tabs: **Download**, **Library**, **Verify** and
-**Bounds check**. It runs
+A window with five tabs: **Download**, **Library**, **Preview**, **Verify**
+and **Bounds check**. It runs
 on macOS and Windows from one codebase, and it drives the same `tilearc` engine
 the command line uses, so both agree on every number.
 
@@ -140,9 +140,10 @@ from those files.
 1. **Park** and **Version** populate from the source above. Tick **Show
    retired** to include versions the viewer no longer lists — they usually
    still work, which is the whole reason for archiving them.
-2. **Zoom levels** default to the park minimum through z17. Watch the tile
-   count: it roughly quadruples per extra level. Anything over 100,000 tiles
-   gets a warning.
+2. **Zoom levels** default to the park's whole range — z11 to z20 for WDW,
+   which is the entire server. That is what archiving wants; the count
+   roughly quadruples per level, so narrow it if you only need the top of
+   the pyramid. Anything over 100,000 tiles gets a warning.
 3. **Coverage** — leave **Only fetch tiles measured to exist** ticked. See
    below.
 4. **Save to** — choose a format and a folder. The folder can be browsed for,
@@ -193,6 +194,17 @@ a park — see the next section. *Folder of tiles* writes `{z}/{x}/{y}.jpg`
 exactly as the Disney servers lay them out. *Zip archive* packs that same
 structure into one file. *MBTiles database* produces a single file for map
 tools — note it stores rows in TMS order, as that format requires.
+
+**Archiving versions out of order.** A library stores a tile only where its
+bytes differ from what it already holds, so a version's folder reads as *what
+this update changed*. That is only true if the update before it is there. If
+you pick a version whose predecessors are missing from the library, the app
+says which ones and how many, and names the one published immediately before.
+
+Nothing is lost either way — no bytes are stored twice, and downloading the
+missing versions later still stores only their own differences — but with gaps
+the folders stop being a history: a version is then the difference from
+whatever happens to be present, which is nothing anybody chose.
 
 **Versions served from somewhere else.** A version with its own tile URL is
 served from a host that isn't the park's. Sometimes that is the real source;
@@ -265,13 +277,18 @@ is for Tokyo only, whose map exists twice — `daytime` and `nighttime`.)
 **The Date column.** Server codes are not in order — WDW runs 47, 105, 106 …
 and then jumps to 900014458 and 671203034 — so sorting by code tells you
 nothing about which map came first, which with ninety-three of them spanning
-nine years is most of what you want to know. No date is stored as a date, so it
-is read out of the label the viewer gave the version when it was archived
-(`May '17`, `Aug '18 (Late)`, `April 2019`), or out of the code where that is
-itself a timestamp, as Tokyo's is. A dated snapshot folder is already the
-answer. Where nothing says — Hong Kong lists nine servers called only
-`Unknown 1` through `Unknown 9` — the cell shows `—` rather than a guess, and
-the tooltip says which label it read.
+nine years is most of what you want to know.
+
+The column shows the date **as the server words it** — `May '17`,
+`Aug '18 (Late)`, `April 2019` — because a single month often carries two or
+three maps and *Early* / *Mid* / *Late* is the only thing that separates them.
+That text cannot sort itself, so the column sorts by the date parsed out of it
+instead, with the qualifier breaking ties inside a month: `Oct '18` stays ahead
+of `Oct '18 (Late)`. Tokyo's code is itself a timestamp and a dated snapshot
+folder is already the answer, so those are used where there is no label. Where
+nothing says at all — Hong Kong lists nine servers called only `Unknown 1`
+through `Unknown 9` — the cell shows what the server called it and the tooltip
+says nothing in it gives a date. Hovering any cell shows the parsed date.
 
 The table opens sorted oldest first. Click any header to sort by that column;
 the counts sort as numbers and the sizes as sizes, so `1,000` doesn't come out
@@ -344,6 +361,30 @@ snapshot, with only the tiles that changed stored in it.
 Park bounds are rectangles; the drawn map is not. A 403 or 404 means "no tile
 here", so those are counted under **no imagery** rather than treated as errors.
 A full WDW job legitimately reports thousands.
+
+### Preview
+
+The archive drawn back into a map. Pick a library folder, a park, a version and
+a zoom, and pan around what you have.
+
+It reads the **catalogue**, not the folders, which is the only way this can
+work: a version's folder holds just the tiles that changed in it, so drawing
+the folder would show a handful of squares in a sea of gaps. The catalogue
+knows where every tile of every version really is, so a version shows its whole
+map — composed, for most tiles, from some older version's files. Hover a tile
+and the status line names it and says which version actually stores it.
+
+Nothing is loaded in bulk. A z20 layer is 344,064 tiles; the canvas asks only
+for the rectangle on screen, so panning across the deepest zoom costs what
+panning across the shallowest does.
+
+**Shanghai draws upside down** until you tick *Rows count up from the south
+(TMS)*. SHDR numbers its tile rows from the bottom where every other park
+numbers them from the top, and the catalogue stores server coordinates as the
+server gives them.
+
+A finished library download opens here automatically, as it does in the Library
+tab; you can also drop a folder on the window.
 
 ### Verify
 
