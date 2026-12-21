@@ -343,6 +343,17 @@ class Catalogue:
     # the scroll range and `tiles_in` fetches only what is on screen.
 
     def parks(self) -> list[str]:
+        """Which parks this library holds.
+
+        From the versions table, which has one row per archived version, and
+        not from the tiles -- DISTINCT over tens of millions of rows to learn
+        half a dozen names is a scan nobody needs.
+        """
+        parks = [r["park"] for r in self.db.execute(
+            "SELECT DISTINCT park FROM versions ORDER BY park")]
+        if parks:
+            return parks
+        # Only for a library whose tiles were recorded without a version row.
         return [r["park"] for r in self.db.execute(
             "SELECT DISTINCT park FROM tiles ORDER BY park")]
 
@@ -357,6 +368,16 @@ class Catalogue:
         return [r["z"] for r in self.db.execute(
             "SELECT DISTINCT z FROM tiles WHERE park=? AND version=? AND mode=? "
             "ORDER BY z", (park, version, mode))]
+
+    def count_tiles(self, park: str, version: str, mode: str, z: int) -> int:
+        """How many tiles this zoom holds. Counted by the database, which does
+        not have to build a row object per tile to do it."""
+        row = self.db.execute(
+            "SELECT COUNT(*) AS n FROM tiles "
+            "WHERE park=? AND version=? AND mode=? AND z=?",
+            (park, version, mode, z),
+        ).fetchone()
+        return row["n"] if row else 0
 
     def extent(
         self, park: str, version: str, mode: str, z: int

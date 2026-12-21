@@ -135,6 +135,23 @@ edits to `boundsByZoom` before pushing them. Nothing about the parks is built
 into the app; the park list, version lists, tile templates and bounds all come
 from those files.
 
+### Tile library
+
+The bar under *Park data* holds **one** library folder, and everything uses it:
+downloads go there, the Library tab lists it, the Preview tab draws it. Choose
+it once with **Choose library…**, or drop a folder onto any of those tabs. It
+is remembered next time the app opens, so normally you choose it once and never
+again. A folder that has gone — an external drive left at home — is quietly
+ignored rather than leaving the app pointed at nothing.
+
+**Opening a library no longer freezes the window.** Counting what an archive
+holds is one pass over every tile of every version, which on a real library is
+millions of rows and takes a noticeable moment. That now happens on a
+background thread: the table says *Counting what this library holds…* and fills
+when it is ready, instead of the window locking up until it finishes. Picking a
+different library while one is still counting is safe — the slower answer is
+discarded rather than overwriting the newer one.
+
 ### Download
 
 1. **Park** and **Version** populate from the source above. Tick **Show
@@ -146,10 +163,11 @@ from those files.
    the pyramid. Anything over 100,000 tiles gets a warning.
 3. **Coverage** — leave **Only fetch tiles measured to exist** ticked. See
    below.
-4. **Save to** — choose a format and a folder. The folder can be browsed for,
-   typed, pasted, or dragged onto the window. The exact path that will be
-   written is shown underneath; if the folder doesn't exist yet it says so,
-   rather than quietly creating a tree at a mistyped path.
+4. **Save to** — choose a format. The folder is the tile library from the bar
+   at the top; you can also type, paste or drop one here, which repoints the
+   whole app. The exact path that will be written is shown underneath; if the
+   folder doesn't exist yet it says so, rather than quietly creating a tree at
+   a mistyped path.
 5. **Download**.
 
 **Coverage.** The zoom bounds in the park configs are rectangles; the drawn map
@@ -324,8 +342,9 @@ The table opens sorted oldest first. Click any header to sort by that column;
 the counts sort as numbers and the sizes as sizes, so `1,000` doesn't come out
 below `999`.
 
-The tab points itself at the library a download just wrote to; **Choose library
-folder…** opens any other, as does typing a path or dropping a folder on it.
+The library is the one chosen in the bar at the top of the window, shared with
+the Download and Preview tabs; dropping a folder on this tab points all three
+at it. **Refresh** re-reads it after something has changed on disk.
 
 ### Initial copy — every version
 
@@ -394,8 +413,17 @@ A full WDW job legitimately reports thousands.
 
 ### Preview
 
-The archive drawn back into a map. Pick a library folder, a park, a version and
-a zoom, and pan around what you have.
+The archive drawn back into a map. Pick a park and a version, then move around
+it the way you would any map:
+
+- **Drag** with the left button to pan — the map follows the hand.
+- **Scroll** to zoom in and out. It zooms on the pointer, so whatever is under
+  the cursor stays under it; anchoring on the window's corner instead makes the
+  thing you were looking at slide away every turn of the wheel.
+- **Double-click** to zoom in a level.
+
+There are no scrollbars. The zoom dropdown still works for jumping straight to
+a level, and follows the wheel.
 
 It reads the **catalogue**, not the folders, which is the only way this can
 work: a version's folder holds just the tiles that changed in it, so drawing
@@ -413,8 +441,8 @@ panning across the shallowest does.
 numbers them from the top, and the catalogue stores server coordinates as the
 server gives them.
 
-A finished library download opens here automatically, as it does in the Library
-tab; you can also drop a folder on the window.
+It shows the library chosen at the top of the window, the same one the Download
+and Library tabs use; dropping a folder here points all three at it.
 
 ### Verify
 
