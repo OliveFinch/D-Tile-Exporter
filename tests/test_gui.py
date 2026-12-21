@@ -30,6 +30,39 @@ def qapp():
     yield app
 
 
+@pytest.fixture(autouse=True)
+def _throwaway_settings(tmp_path_factory, monkeypatch):
+    """Keep the remembered library out of the real settings file."""
+    from PySide6.QtCore import QSettings
+
+    folder = tmp_path_factory.mktemp("settings")
+    QSettings.setDefaultFormat(QSettings.IniFormat)
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(folder))
+    yield
+
+
+def _library_tab(qapp, root=None):
+    """A Library tab on a throwaway shared source, filled and settled."""
+    from tilearc_gui.library_source import LibrarySource
+    from tilearc_gui.library_tab import LibraryTab
+
+    tab = LibraryTab(LibrarySource())
+    if root is not None:
+        tab.set_root(root)
+        drain(qapp)
+    return tab
+
+
+def _preview_tab(root=None):
+    from tilearc_gui.library_source import LibrarySource
+    from tilearc_gui.preview_tab import PreviewTab
+
+    tab = PreviewTab(LibrarySource())
+    if root is not None:
+        tab.set_root(root)
+    return tab
+
+
 @pytest.fixture
 def context(fixtures_dir):
     ctx = AppContext()
@@ -944,11 +977,8 @@ def _library(root):
 
 
 def test_library_tab_lists_what_the_archive_holds(qapp, tmp_path):
-    from tilearc_gui.library_tab import LibraryTab
-
     _library(tmp_path)
-    tab = LibraryTab()
-    tab.set_root(tmp_path)
+    tab = _library_tab(qapp, tmp_path)
 
     assert tab.table.rowCount() == 2
     rows = {
@@ -972,13 +1002,10 @@ def test_library_tab_finds_the_version_that_actually_stores_a_tile(qapp, tmp_pat
     wdw/105/11/0/0.jpg does not exist -- it did not change -- but version 105
     does have that tile, and it is in 47.
     """
-    from tilearc_gui.library_tab import LibraryTab
-
     _library(tmp_path)
     assert not (tmp_path / "wdw" / "105" / "11" / "0" / "0.jpg").exists()
 
-    tab = LibraryTab()
-    tab.set_root(tmp_path)
+    tab = _library_tab(qapp, tmp_path)
     tab.q_park.setText("wdw")
     tab.q_version.setText("105")
     tab.q_z.setText("11")
@@ -991,11 +1018,8 @@ def test_library_tab_finds_the_version_that_actually_stores_a_tile(qapp, tmp_pat
 
 
 def test_library_tab_says_when_a_tile_is_simply_not_there(qapp, tmp_path):
-    from tilearc_gui.library_tab import LibraryTab
-
     _library(tmp_path)
-    tab = LibraryTab()
-    tab.set_root(tmp_path)
+    tab = _library_tab(qapp, tmp_path)
     for box, value in ((tab.q_park, "wdw"), (tab.q_version, "105"),
                        (tab.q_z, "11"), (tab.q_x, "9"), (tab.q_y, "9")):
         box.setText(value)
@@ -1006,10 +1030,7 @@ def test_library_tab_says_when_a_tile_is_simply_not_there(qapp, tmp_path):
 def test_library_tab_does_not_create_a_catalogue_in_a_stray_folder(qapp, tmp_path):
     """Opening a Catalogue makes one, so a wrong folder would gain a database."""
     from tilearc.library import CATALOGUE_NAME
-    from tilearc_gui.library_tab import LibraryTab
-
-    tab = LibraryTab()
-    tab.set_root(tmp_path)
+    tab = _library_tab(qapp, tmp_path)
     assert "No catalogue here" in tab.summary.text()
     assert tab.table.rowCount() == 0
 
@@ -1023,11 +1044,8 @@ def test_library_tab_does_not_create_a_catalogue_in_a_stray_folder(qapp, tmp_pat
 
 
 def test_library_tab_rejects_coordinates_that_are_not_numbers(qapp, tmp_path):
-    from tilearc_gui.library_tab import LibraryTab
-
     _library(tmp_path)
-    tab = LibraryTab()
-    tab.set_root(tmp_path)
+    tab = _library_tab(qapp, tmp_path)
     for box, value in ((tab.q_park, "wdw"), (tab.q_version, "47"),
                        (tab.q_z, "eleven"), (tab.q_x, "0"), (tab.q_y, "0")):
         box.setText(value)
@@ -1035,7 +1053,9 @@ def test_library_tab_rejects_coordinates_that_are_not_numbers(qapp, tmp_path):
     assert "whole numbers" in tab.found.text()
 
 
-def test_the_window_has_a_library_tab_wired_to_the_download(qapp, context, monkeypatch):
+def test_the_window_has_a_library_tab_wired_to_the_download(
+    qapp, context, monkeypatch, tmp_path
+):
     from tilearc_gui.main_window import MainWindow
 
     window = MainWindow()
@@ -1043,10 +1063,11 @@ def test_the_window_has_a_library_tab_wired_to_the_download(qapp, context, monke
     titles = [window.tabs.tabText(i) for i in range(window.tabs.count())]
     assert "Library" in titles
 
-    seen = []
-    monkeypatch.setattr(window.library_tab, "set_root", lambda root: seen.append(root))
-    window.download_tab.library_written.emit("/somewhere")
-    assert seen == ["/somewhere"]
+    reloaded = []
+    monkeypatch.setattr(window.library_tab, "reload", lambda: reloaded.append(1))
+    window.download_tab.library_written.emit(str(tmp_path))
+    assert window.library.root == tmp_path, "the one shared library moves"
+    assert reloaded, "and the tab re-reads it"
 
 
 # ---------------------------------------------------------------------------
@@ -1162,26 +1183,60 @@ def test_a_folder_dropped_on_the_download_tab_becomes_the_destination(
 
 
 def test_a_folder_dropped_on_the_library_tab_opens_it(qapp, tmp_path):
-    from tilearc_gui.library_tab import LibraryTab
-
     _library(tmp_path)
-    tab = LibraryTab()
+    tab = _library_tab(qapp)
     _drop(tab, tmp_path)
+    drain(qapp)
 
     assert tab.root == tmp_path
     assert tab.table.rowCount() == 2
 
 
-def test_a_library_folder_can_be_typed(qapp, tmp_path):
+def test_choosing_the_library_once_points_every_tab_at_it(qapp, context, tmp_path):
+    """The whole point of the shared source: one choice, not three."""
+    from tilearc_gui.library_source import LibrarySource
     from tilearc_gui.library_tab import LibraryTab
+    from tilearc_gui.preview_tab import PreviewTab
 
     _library(tmp_path)
-    tab = LibraryTab()
-    tab.path_edit.setText(str(tmp_path))
-    tab.path_edit.editingFinished.emit()
+    shared = LibrarySource()
+    download = DownloadTab(context, shared)
+    library = LibraryTab(shared)
+    preview = PreviewTab(shared)
 
-    assert tab.root == tmp_path
-    assert tab.table.rowCount() == 2
+    # Typed into the one place it is still typed: the download destination.
+    download.destination_edit.setText(str(tmp_path))
+    download.destination_edit.editingFinished.emit()
+    drain(qapp)
+
+    assert shared.root == tmp_path
+    assert library.root == tmp_path
+    assert preview.root == tmp_path
+    assert library.table.rowCount() == 2
+    assert preview.park_combo.currentText() == "wdw"
+
+
+def test_the_library_is_remembered_next_launch(qapp, tmp_path):
+    """Chosen once means once, not once per launch."""
+    from tilearc_gui.library_source import LibrarySource
+
+    _library(tmp_path)
+    LibrarySource().set_root(tmp_path)
+
+    fresh = LibrarySource()
+    assert fresh.root is None
+    fresh.restore()
+    assert fresh.root == tmp_path
+
+
+def test_a_library_that_has_gone_away_is_not_restored(qapp, tmp_path):
+    """An external drive left at home must not leave the app stuck."""
+    from tilearc_gui.library_source import LibrarySource
+
+    LibrarySource().set_root(tmp_path / "not-here")
+    fresh = LibrarySource()
+    fresh.restore()
+    assert fresh.root is None
 
 
 def test_the_pickers_are_the_only_route_to_a_file_dialog(qapp):
@@ -1390,11 +1445,8 @@ def test_switching_coverage_off_clears_the_mismatch(qapp, context, tmp_path):
 
 def test_the_library_dates_each_version_from_its_label(qapp, tmp_path):
     """The codes are not ordered; 47 and 105 are May '17 and Jun '18."""
-    from tilearc_gui.library_tab import LibraryTab
-
     _library(tmp_path)
-    tab = LibraryTab()
-    tab.set_root(tmp_path)
+    tab = _library_tab(qapp, tmp_path)
 
     dates = {
         tab.table.item(r, 1).text(): tab.table.item(r, 2).text()
@@ -1408,11 +1460,8 @@ def test_the_library_dates_each_version_from_its_label(qapp, tmp_path):
 
 
 def test_the_library_opens_sorted_oldest_first(qapp, tmp_path):
-    from tilearc_gui.library_tab import LibraryTab
-
     _library(tmp_path)
-    tab = LibraryTab()
-    tab.set_root(tmp_path)
+    tab = _library_tab(qapp, tmp_path)
 
     order = [tab.table.item(r, 1).text() for r in range(tab.table.rowCount())]
     assert order == ["47", "105"], "by code alone 105 would come first"
@@ -1421,11 +1470,8 @@ def test_the_library_opens_sorted_oldest_first(qapp, tmp_path):
 def test_clicking_a_column_sorts_by_what_it_means(qapp, tmp_path):
     """As text "1,000" sorts before "999", which would make the counts lie."""
     from PySide6.QtCore import Qt
-    from tilearc_gui.library_tab import LibraryTab
-
     _library(tmp_path)
-    tab = LibraryTab()
-    tab.set_root(tmp_path)
+    tab = _library_tab(qapp, tmp_path)
     assert tab.table.isSortingEnabled()
 
     # Reverse the date order and back again; the rows must follow.
@@ -1448,7 +1494,6 @@ def test_an_undated_version_says_so_rather_than_guessing(qapp, tmp_path):
     from tilearc.config import ParkConfig, TileBounds, VersionEntry
     from tilearc.library import LibraryWriter
     from tilearc.plan import JobPlan, ZoomPlan
-    from tilearc_gui.library_tab import LibraryTab
 
     park = ParkConfig(
         park_id="hkdl", label="HKDL", tile_template="https://cdn/{z}/{x}/{y}.jpg",
@@ -1463,8 +1508,7 @@ def test_an_undated_version_says_so_rather_than_guessing(qapp, tmp_path):
     writer.finalize({"park": {"id": "hkdl"}}, complete=True)
     writer.catalogue.close()
 
-    tab = LibraryTab()
-    tab.set_root(tmp_path)
+    tab = _library_tab(qapp, tmp_path)
     assert tab.table.item(0, 2).text() == "Unknown 1", "show what the server says"
     tip = tab.table.item(0, 2).toolTip()
     assert "when this map is from" in tip
@@ -1821,11 +1865,8 @@ def _picture_library(root, versions=("47", "105")):
 
 
 def test_the_preview_finds_the_parks_versions_and_zooms(qapp, tmp_path):
-    from tilearc_gui.preview_tab import PreviewTab
-
     _picture_library(tmp_path)
-    tab = PreviewTab()
-    tab.set_root(tmp_path)
+    tab = _preview_tab(tmp_path)
 
     assert [tab.park_combo.itemText(i) for i in range(tab.park_combo.count())] == ["wdw"]
     versions = [tab.version_combo.itemText(i) for i in range(tab.version_combo.count())]
@@ -1839,11 +1880,8 @@ def test_the_preview_finds_the_parks_versions_and_zooms(qapp, tmp_path):
 def test_the_preview_draws_the_archived_tiles(qapp, tmp_path):
     """Reads the JPEGs off disk and paints them; the pixels prove the path."""
     from PySide6.QtGui import QPixmap
-    from tilearc_gui.preview_tab import PreviewTab
-
     _picture_library(tmp_path)
-    tab = PreviewTab()
-    tab.set_root(tmp_path)
+    tab = _preview_tab(tmp_path)
     tab.canvas.resize(600, 400)
     qapp.processEvents()
 
@@ -1862,13 +1900,10 @@ def test_the_preview_draws_the_archived_tiles(qapp, tmp_path):
 
 def test_the_preview_shows_a_version_its_unchanged_tiles_too(qapp, tmp_path):
     """wdw/105/11/0/0.jpg does not exist; 105 still has that tile."""
-    from tilearc_gui.preview_tab import PreviewTab
-
     _picture_library(tmp_path)
     assert not (tmp_path / "wdw" / "105" / "11" / "0" / "0.jpg").exists()
 
-    tab = PreviewTab()
-    tab.set_root(tmp_path)
+    tab = _preview_tab(tmp_path)
     assert tab.version_combo.currentText() == "105"
 
     where = tab.canvas.describe(0, 0)
@@ -1877,21 +1912,15 @@ def test_the_preview_shows_a_version_its_unchanged_tiles_too(qapp, tmp_path):
 
 
 def test_the_preview_says_when_a_tile_is_not_in_this_version(qapp, tmp_path):
-    from tilearc_gui.preview_tab import PreviewTab
-
     _picture_library(tmp_path)
-    tab = PreviewTab()
-    tab.set_root(tmp_path)
+    tab = _preview_tab(tmp_path)
     assert "not in this version" in tab.canvas.describe(9, 9)
 
 
 def test_the_preview_only_asks_for_the_tiles_on_screen(qapp, tmp_path):
     """A z20 layer is 344,064 tiles. The window must bound the query."""
-    from tilearc_gui.preview_tab import PreviewTab
-
     _picture_library(tmp_path)
-    tab = PreviewTab()
-    tab.set_root(tmp_path)
+    tab = _preview_tab(tmp_path)
     tab.canvas.resize(300, 300)      # about one tile across
     qapp.processEvents()
 
@@ -1904,11 +1933,8 @@ def test_the_preview_only_asks_for_the_tiles_on_screen(qapp, tmp_path):
 
 def test_tms_rows_can_be_turned_the_right_way_up(qapp, tmp_path):
     """Shanghai counts rows up from the south, so its archive draws inverted."""
-    from tilearc_gui.preview_tab import PreviewTab
-
     _picture_library(tmp_path)
-    tab = PreviewTab()
-    tab.set_root(tmp_path)
+    tab = _preview_tab(tmp_path)
 
     assert tab.canvas.tile_at(10, 10) == (0, 0)
     tab.flip.setChecked(True)
@@ -1918,25 +1944,25 @@ def test_tms_rows_can_be_turned_the_right_way_up(qapp, tmp_path):
 
 def test_the_preview_on_a_folder_with_no_catalogue(qapp, tmp_path):
     from tilearc.library import CATALOGUE_NAME
-    from tilearc_gui.preview_tab import PreviewTab
-
-    tab = PreviewTab()
-    tab.set_root(tmp_path)
+    tab = _preview_tab(tmp_path)
     assert CATALOGUE_NAME in tab.status.text()
     assert not (tmp_path / CATALOGUE_NAME).exists(), "must not create one"
 
 
-def test_a_finished_download_opens_in_the_preview_too(qapp, context, monkeypatch):
+def test_a_finished_download_opens_in_the_preview_too(
+    qapp, context, monkeypatch, tmp_path
+):
     from tilearc_gui.main_window import MainWindow
 
     window = MainWindow()
     drain(qapp)
     assert "Preview" in [window.tabs.tabText(i) for i in range(window.tabs.count())]
 
-    seen = []
-    monkeypatch.setattr(window.preview_tab, "set_root", lambda root: seen.append(root))
-    window.download_tab.library_written.emit("/somewhere")
-    assert seen == ["/somewhere"]
+    reloaded = []
+    monkeypatch.setattr(window.preview_tab, "reload", lambda: reloaded.append(1))
+    window.download_tab.library_written.emit(str(tmp_path))
+    assert window.library.root == tmp_path
+    assert reloaded
 
 
 # ---------------------------------------------------------------------------

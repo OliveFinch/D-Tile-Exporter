@@ -31,7 +31,8 @@ from tilearc.library import CATALOGUE_NAME, Catalogue, human_saving
 from tilearc.versiondate import version_date, version_sort_key
 
 from .formatting import human_bytes
-from .pickers import choose_directory, dropped_directory
+from .pickers import dropped_directory
+from .workers import run_async
 
 COLUMNS = (
     "Park", "Version", "Date", "Tiles", "Stored here", "Reused", "On disk", "Done",
@@ -61,11 +62,17 @@ class _Cell(QTableWidgetItem):
 
 
 class LibraryTab(QWidget):
-    def __init__(self) -> None:
+    def __init__(self, library) -> None:
         super().__init__()
-        self.root: Path | None = None
+        self.library = library
+        self._generation = 0
         self._build()
         self.setAcceptDrops(True)
+        self.library.changed.connect(self._library_changed)
+
+    @property
+    def root(self) -> Path | None:
+        return self.library.root
 
     def _build(self) -> None:
         outer = QVBoxLayout(self)
@@ -80,20 +87,9 @@ class LibraryTab(QWidget):
         )
 
         picker = QHBoxLayout()
-        # Typed as well as browsed, and droppable: the system's folder panel is
-        # a separate process, and a wedged one must not take the tab with it.
-        self.path_edit = QLineEdit()
-        self.path_edit.setPlaceholderText(
-            "type or paste a library folder, or drop one onto this window"
-        )
-        self.path_edit.returnPressed.connect(self._typed)
-        self.path_edit.editingFinished.connect(self._typed)
-        picker.addWidget(self.path_edit, 1)
-        self.browse = QPushButton("Choose library folder…")
-        self.browse.clicked.connect(self._choose)
-        picker.addWidget(self.browse)
+        picker.addStretch(1)
         self.refresh_button = QPushButton("Refresh")
-        self.refresh_button.clicked.connect(self.refresh)
+        self.refresh_button.clicked.connect(self.reload)
         self.refresh_button.setEnabled(False)
         picker.addWidget(self.refresh_button)
         outer.addLayout(picker)
@@ -151,23 +147,14 @@ class LibraryTab(QWidget):
 
     # ------------------------------------------------------------------ use
 
-    @Slot()
-    def _choose(self) -> None:
-        chosen = choose_directory(self, "Library folder", self.root)
-        if chosen:
-            self.set_root(chosen)
-
-    @Slot()
-    def _typed(self) -> None:
-        text = self.path_edit.text().strip()
-        if text and Path(text).expanduser() != self.root:
-            self.set_root(Path(text).expanduser())
-
     def set_root(self, root: Path) -> None:
-        self.root = Path(root)
-        self.path_edit.setText(str(self.root))
-        self.refresh_button.setEnabled(True)
-        self.refresh()
+        """Point the whole app at this library, not just this tab."""
+        self.library.set_root(root)
+
+    @Slot(object)
+    def _library_changed(self, root) -> None:
+        self.refresh_button.setEnabled(root is not None)
+        self.reload()
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt's name
         if dropped_directory(event.mimeData()) is not None:
@@ -177,30 +164,63 @@ class LibraryTab(QWidget):
         folder = dropped_directory(event.mimeData())
         if folder is None:
             return
-        self.set_root(folder)
+        self.library.set_root(folder)
         event.acceptProposedAction()
 
     @Slot()
-    def refresh(self) -> None:
+    def reload(self) -> None:
+        """Read the catalogue on a worker thread and fill the table after.
+
+        Counting every tile of every version is one pass over the whole table,
+        which on a real archive is millions of rows. Doing it here froze the
+        window for as long as it took, which is most of what "slow to open"
+        meant.
+        """
         self.table.setRowCount(0)
         if self.root is None:
+            self.summary.setText("—")
             return
-        if not (self.root / CATALOGUE_NAME).is_file():
+        if not self.library.has_catalogue:
             self.summary.setText(
                 f"<b>No catalogue here.</b> {CATALOGUE_NAME} is written by a "
                 f"download whose format is Library — this folder has not had one."
             )
             return
 
-        catalogue = Catalogue(self.root)
-        try:
-            stats = catalogue.stats()
-            recorded = {
-                (row["park"], row["version"]): row
-                for row in catalogue.versions()
-            }
-        finally:
-            catalogue.close()
+        self._generation += 1
+        generation = self._generation
+        self.summary.setText("Counting what this library holds…")
+        library = self.library
+
+        def read():
+            catalogue = library.open_catalogue()
+            if catalogue is None:
+                return [], {}
+            try:
+                return catalogue.stats(), {
+                    (row["park"], row["version"]): dict(row)
+                    for row in catalogue.versions()
+                }
+            finally:
+                catalogue.close()
+
+        run_async(
+            read,
+            lambda payload, g=generation: self._fill(payload, g),
+            lambda message, g=generation: self._failed(message, g),
+        )
+
+    def _failed(self, message: str, generation: int) -> None:
+        if generation != self._generation:
+            return
+        self.summary.setText(f"<b>Could not read the catalogue.</b> {message}")
+
+    def _fill(self, payload, generation: int) -> None:
+        # A library picked and then changed again before the first read came
+        # back must not overwrite the second one's answer.
+        if generation != self._generation:
+            return
+        stats, recorded = payload
 
         if not stats:
             self.summary.setText("<b>The library is empty.</b>")

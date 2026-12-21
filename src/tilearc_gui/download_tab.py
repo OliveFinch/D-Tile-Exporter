@@ -44,6 +44,7 @@ from tilearc.tdr import (
 from tilearc.urls import build_source
 
 from .context import AppContext
+from .library_source import LibrarySource
 from .formatting import human_bytes, human_duration
 from .pickers import choose_directory, choose_file, dropped_directory
 from .workers import ChainWorker, DownloadWorker, run_async
@@ -75,9 +76,12 @@ class DownloadTab(QWidget):
     #: show what the run actually put there.
     library_written = Signal(object)
 
-    def __init__(self, context: AppContext) -> None:
+    def __init__(self, context: AppContext, library=None) -> None:
         super().__init__()
         self.context = context
+        # The one chosen library. The destination is that folder: picking it
+        # here, on the Library tab or in the bar above is all the same choice.
+        self.library = library if library is not None else LibrarySource()
         self.park: ParkConfig | None = None
         self.versions: list[VersionEntry] = []
         self.plan = None
@@ -97,6 +101,9 @@ class DownloadTab(QWidget):
         self._build()
         self.setAcceptDrops(True)
         self.context.changed.connect(self.reload_parks)
+        self.library.changed.connect(self._library_changed)
+        if self.library.root is not None:
+            self._set_destination(self.library.root)
 
     # ------------------------------------------------------------------ UI
 
@@ -752,6 +759,15 @@ class DownloadTab(QWidget):
         if echo:
             self.destination_edit.setText(str(folder) if folder else "")
         self._update_destination_label()
+        # Chosen here is chosen everywhere: the Library and Preview tabs read
+        # the same folder, and nobody should have to point three things at it.
+        if folder is not None and folder != self.library.root:
+            self.library.set_root(folder)
+
+    @Slot(object)
+    def _library_changed(self, root) -> None:
+        if root is not None and root != self.destination:
+            self._set_destination(Path(root))
 
     # -- drag and drop ------------------------------------------------------
     # The gesture someone reaches for when a folder picker will not open.

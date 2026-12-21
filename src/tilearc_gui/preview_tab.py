@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QLabel,
-    QPushButton,
     QVBoxLayout,
     QWidget,
 )
@@ -32,7 +31,7 @@ from PySide6.QtWidgets import (
 from tilearc.library import CATALOGUE_NAME, Catalogue
 from tilearc.versiondate import version_sort_key
 
-from .pickers import choose_directory, dropped_directory
+from .pickers import dropped_directory
 
 #: Disney's tiles are 256px. The canvas draws them at their own size: this is
 #: an archive viewer, so a tile should look exactly like the file it came from.
@@ -61,6 +60,10 @@ class TileCanvas(QAbstractScrollArea):
         self.extent: tuple[int, int, int, int] | None = None
         self.flip_rows = False
         self._cache: OrderedDict[tuple[int, int], QPixmap | None] = OrderedDict()
+        # Held open rather than reopened per paint and per mouse-move. Each
+        # open is only a millisecond, but at sixty repaints a second against a
+        # library on an external disk that millisecond is the frame.
+        self._catalogue: Catalogue | None = None
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
         self.viewport().setBackgroundRole(self.backgroundRole())
@@ -71,12 +74,34 @@ class TileCanvas(QAbstractScrollArea):
         self, root: Path | None, park: str, version: str, mode: str, zoom: int,
         extent: tuple[int, int, int, int] | None,
     ) -> None:
+        if root != self.root:
+            self._close_catalogue()
         self.root = root
         self.park, self.version, self.mode, self.zoom = park, version, mode, zoom
         self.extent = extent
         self._cache.clear()
         self._resize_scrollbars()
         self.viewport().update()
+
+    def _close_catalogue(self) -> None:
+        if self._catalogue is not None:
+            try:
+                self._catalogue.close()
+            except Exception:
+                pass
+            self._catalogue = None
+
+    def _open(self) -> Catalogue | None:
+        if self._catalogue is None and self.root is not None:
+            try:
+                self._catalogue = Catalogue(self.root)
+            except Exception:
+                return None
+        return self._catalogue
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        self._close_catalogue()
+        super().closeEvent(event)
 
     def set_flip_rows(self, flip: bool) -> None:
         """Shanghai counts its rows up from the south (TMS), so its archive
@@ -149,16 +174,12 @@ class TileCanvas(QAbstractScrollArea):
         min_x, max_x, min_y, max_y = self.extent
         left = self.horizontalScrollBar().value()
         top = self.verticalScrollBar().value()
-        try:
-            catalogue = Catalogue(self.root)
-        except Exception:
+        catalogue = self._open()
+        if catalogue is None:
             return
-        try:
-            found = catalogue.tiles_in(
-                self.park, self.version, self.mode, self.zoom, *window
-            )
-        finally:
-            catalogue.close()
+        found = catalogue.tiles_in(
+            self.park, self.version, self.mode, self.zoom, *window
+        )
 
         for x, y, relpath in found:
             pixmap = self._pixmap(x, y, relpath)
@@ -193,14 +214,10 @@ class TileCanvas(QAbstractScrollArea):
 
     def describe(self, x: int, y: int) -> str:
         """Where this tile's bytes actually are, which is the useful part."""
-        try:
-            catalogue = Catalogue(self.root)
-        except Exception:
+        catalogue = self._open()
+        if catalogue is None:
             return ""
-        try:
-            path = catalogue.resolve(self.park, self.version, self.zoom, x, y, self.mode)
-        finally:
-            catalogue.close()
+        path = catalogue.resolve(self.park, self.version, self.zoom, x, y, self.mode)
         if path is None:
             return f"{self.zoom}/{x}/{y}  —  not in this version"
         # relpath is {park}/{storing version}/..., and for most tiles that
@@ -214,12 +231,17 @@ class TileCanvas(QAbstractScrollArea):
 class PreviewTab(QWidget):
     """Pick a park, a version and a zoom, and look at the archive."""
 
-    def __init__(self) -> None:
+    def __init__(self, library) -> None:
         super().__init__()
-        self.root: Path | None = None
+        self.library = library
         self._loading = False
         self._build()
         self.setAcceptDrops(True)
+        self.library.changed.connect(lambda _root: self.reload())
+
+    @property
+    def root(self) -> Path | None:
+        return self.library.root
 
     def _build(self) -> None:
         outer = QVBoxLayout(self)
@@ -232,15 +254,6 @@ class PreviewTab(QWidget):
                 "which."
             )
         )
-
-        picker = QHBoxLayout()
-        self.path_label = QLabel("No library chosen")
-        self.path_label.setStyleSheet("color: gray;")
-        picker.addWidget(self.path_label, 1)
-        self.browse = QPushButton("Choose library folder…")
-        self.browse.clicked.connect(self._choose)
-        picker.addWidget(self.browse)
-        outer.addLayout(picker)
 
         chooser = QHBoxLayout()
         self.park_combo = QComboBox()
@@ -278,16 +291,9 @@ class PreviewTab(QWidget):
 
     # ------------------------------------------------------------------ use
 
-    @Slot()
-    def _choose(self) -> None:
-        chosen = choose_directory(self, "Library folder", self.root)
-        if chosen:
-            self.set_root(chosen)
-
     def set_root(self, root: Path) -> None:
-        self.root = Path(root)
-        self.path_label.setText(str(self.root))
-        self.reload()
+        """Point the whole app at this library, not just this tab."""
+        self.library.set_root(root)
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt's name
         if dropped_directory(event.mimeData()) is not None:
@@ -297,16 +303,11 @@ class PreviewTab(QWidget):
         folder = dropped_directory(event.mimeData())
         if folder is None:
             return
-        self.set_root(folder)
+        self.library.set_root(folder)
         event.acceptProposedAction()
 
     def _catalogue(self) -> Catalogue | None:
-        if self.root is None or not (self.root / CATALOGUE_NAME).is_file():
-            return None
-        try:
-            return Catalogue(self.root)
-        except Exception:
-            return None
+        return self.library.open_catalogue()
 
     @Slot()
     def reload(self) -> None:
@@ -417,8 +418,7 @@ class PreviewTab(QWidget):
             return
         try:
             extent = catalogue.extent(park, version, mode, zoom)
-            held = len(catalogue.tiles_in(
-                park, version, mode, zoom, -(2**31), 2**31, -(2**31), 2**31))
+            held = catalogue.count_tiles(park, version, mode, zoom)
         finally:
             catalogue.close()
 
