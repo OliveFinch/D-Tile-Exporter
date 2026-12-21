@@ -16,7 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 pytest.importorskip("PySide6", reason="the GUI extra is not installed")
 
-from PySide6.QtCore import QThreadPool  # noqa: E402
+from PySide6.QtCore import Qt, QThreadPool  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from tilearc_gui.download_tab import DownloadTab  # noqa: E402
@@ -2051,3 +2051,162 @@ def test_rechecking_does_nothing_without_a_library(qapp, context, tmp_path):
     _select_format(tab, "zip")
     tab._set_destination(tmp_path)
     assert tab._drop_believed_tiles() == 0
+
+
+# ---------------------------------------------------------------------------
+# the preview as a map: drag to pan, wheel to zoom
+# ---------------------------------------------------------------------------
+
+
+def _pyramid_library(root):
+    """Two zoom levels of one version, z12 being z11 doubled."""
+    from tilearc.config import ParkConfig, TileBounds, VersionEntry
+    from tilearc.library import LibraryWriter
+    from tilearc.plan import JobPlan, ZoomPlan
+
+    park = ParkConfig(
+        park_id="wdw", label="WDW", tile_template="https://cdn/{z}/{x}/{y}.jpg",
+        min_zoom=11, max_zoom=12, y_scheme="xyz",
+        bounds_by_zoom={11: TileBounds(0, 3, 0, 3)},
+    )
+    plan = JobPlan(park=park, version=VersionEntry(code="47", label="May '17"),
+                   zooms=[ZoomPlan(11, TileBounds(0, 3, 0, 3))], modes=[])
+    writer = LibraryWriter(root, plan)
+    writer.open()
+    for z, side in ((11, 4), (12, 8)):
+        for x in range(side):
+            for y in range(side):
+                writer.write_tile(z, x, y, "", _tile_bytes("#204080"))
+    writer.finalize({"park": {"id": "wdw"}}, complete=True)
+    writer.catalogue.close()
+
+
+def _map_tab(qapp, tmp_path, width=300, height=200):
+    _pyramid_library(tmp_path)
+    tab = _preview_tab(tmp_path)
+    tab.canvas.resize(width, height)
+    qapp.processEvents()
+    return tab
+
+
+def test_the_map_has_no_scrollbars_to_aim_at(qapp, tmp_path):
+    tab = _map_tab(qapp, tmp_path)
+    assert tab.canvas.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
+    assert tab.canvas.verticalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
+
+
+def test_dragging_moves_the_map_under_the_hand(qapp, tmp_path):
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    tab = _map_tab(qapp, tmp_path)
+    canvas = tab.canvas
+    canvas.horizontalScrollBar().setValue(200)
+    canvas.verticalScrollBar().setValue(150)
+
+    def press(x, y, kind):
+        event = QMouseEvent(kind, QPointF(x, y), Qt.LeftButton,
+                            Qt.LeftButton, Qt.NoModifier)
+        return event
+
+    canvas.mousePressEvent(press(100, 100, QMouseEvent.Type.MouseButtonPress))
+    assert canvas.viewport().cursor().shape() == Qt.ClosedHandCursor
+    canvas.mouseMoveEvent(press(130, 120, QMouseEvent.Type.MouseMove))
+
+    # Dragged 30 right and 20 down, so the view moved 30 left and 20 up.
+    assert canvas.horizontalScrollBar().value() == 170
+    assert canvas.verticalScrollBar().value() == 130
+
+    canvas.mouseReleaseEvent(press(130, 120, QMouseEvent.Type.MouseButtonRelease))
+    assert canvas.viewport().cursor().shape() == Qt.OpenHandCursor
+
+
+def test_dragging_does_not_report_tiles_underneath(qapp, tmp_path):
+    """Hovering is for reading; dragging is for moving."""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    tab = _map_tab(qapp, tmp_path)
+    seen = []
+    tab.canvas.hovered.connect(seen.append)
+
+    def at(x, y, kind):
+        return QMouseEvent(kind, QPointF(x, y), Qt.LeftButton,
+                           Qt.LeftButton, Qt.NoModifier)
+
+    tab.canvas.mouseMoveEvent(at(50, 50, QMouseEvent.Type.MouseMove))
+    assert seen, "a plain move still says what is under it"
+
+    seen.clear()
+    tab.canvas.mousePressEvent(at(50, 50, QMouseEvent.Type.MouseButtonPress))
+    tab.canvas.mouseMoveEvent(at(90, 90, QMouseEvent.Type.MouseMove))
+    assert seen == []
+
+
+def test_the_wheel_zooms_rather_than_scrolls(qapp, tmp_path):
+    from PySide6.QtCore import QPoint, QPointF
+    from PySide6.QtGui import QWheelEvent
+
+    tab = _map_tab(qapp, tmp_path)
+    assert [tab.zoom_combo.itemData(i) for i in range(tab.zoom_combo.count())] == [11, 12]
+    assert tab.zoom_combo.currentData() == 11
+
+    def wheel(dy):
+        return QWheelEvent(
+            QPointF(150, 100), QPointF(150, 100), QPoint(0, 0), QPoint(0, dy),
+            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False,
+        )
+
+    tab.canvas.wheelEvent(wheel(120))
+    assert tab.zoom_combo.currentData() == 12, "wheel up goes deeper"
+    tab.canvas.wheelEvent(wheel(-120))
+    assert tab.zoom_combo.currentData() == 11, "and back out"
+
+
+def test_the_wheel_stops_at_the_ends(qapp, tmp_path):
+    from PySide6.QtCore import QPoint
+
+    tab = _map_tab(qapp, tmp_path)
+    tab.canvas.zoom_requested.emit(-1, QPoint(150, 100))
+    assert tab.zoom_combo.currentData() == 11, "no shallower level exists"
+    tab.canvas.zoom_requested.emit(1, QPoint(150, 100))
+    tab.canvas.zoom_requested.emit(1, QPoint(150, 100))
+    assert tab.zoom_combo.currentData() == 12, "and no deeper one"
+
+
+def test_zooming_keeps_what_is_under_the_pointer_under_it(qapp, tmp_path):
+    """Anchor on the window corner instead and the map slides away every turn."""
+    from PySide6.QtCore import QPoint
+
+    tab = _map_tab(qapp, tmp_path)
+    canvas = tab.canvas
+    canvas.horizontalScrollBar().setValue(180)
+    canvas.verticalScrollBar().setValue(140)
+
+    point = QPoint(170, 90)
+    before = canvas.tile_point_at(point.x(), point.y())
+    assert before is not None
+
+    canvas.zoom_requested.emit(1, point)
+    after = canvas.tile_point_at(point.x(), point.y())
+
+    # One tile at z11 is four at z12, so the same ground is twice the number.
+    assert after == pytest.approx((before[0] * 2, before[1] * 2), abs=0.02)
+
+
+def test_double_click_zooms_in(qapp, tmp_path):
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    tab = _map_tab(qapp, tmp_path)
+    tab.canvas.mouseDoubleClickEvent(QMouseEvent(
+        QMouseEvent.Type.MouseButtonDblClick, QPointF(100, 80),
+        Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+    assert tab.zoom_combo.currentData() == 12
+
+
+def test_a_map_smaller_than_the_window_is_centred(qapp, tmp_path):
+    tab = _map_tab(qapp, tmp_path, width=2000, height=2000)
+    ox, oy = tab.canvas._origin()
+    assert ox > 0 and oy > 0, "not jammed into the top-left corner"
+    assert tab.canvas.tile_at(ox + 10, oy + 10) == (0, 0)

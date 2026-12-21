@@ -413,8 +413,17 @@ A full WDW job legitimately reports thousands.
 
 ### Preview
 
-The archive drawn back into a map. Pick a library folder, a park, a version and
-a zoom, and pan around what you have.
+The archive drawn back into a map. Pick a park and a version, then move around
+it the way you would any map:
+
+- **Drag** with the left button to pan — the map follows the hand.
+- **Scroll** to zoom in and out. It zooms on the pointer, so whatever is under
+  the cursor stays under it; anchoring on the window's corner instead makes the
+  thing you were looking at slide away every turn of the wheel.
+- **Double-click** to zoom in a level.
+
+There are no scrollbars. The zoom dropdown still works for jumping straight to
+a level, and follows the wheel.
 
 It reads the **catalogue**, not the folders, which is the only way this can
 work: a version's folder holds just the tiles that changed in it, so drawing

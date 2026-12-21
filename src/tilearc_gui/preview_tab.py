@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import QRect, Qt, Signal, Slot
+from PySide6.QtCore import QPoint, QRect, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractScrollArea,
@@ -43,14 +43,18 @@ CACHE_TILES = 400
 
 
 class TileCanvas(QAbstractScrollArea):
-    """A pannable grid of archived tiles, drawn straight from disk.
+    """A map of the archived tiles: drag to pan, wheel to zoom.
 
     A scroll area rather than a QGraphicsScene because the scene would want an
-    item per tile, and there can be a third of a million of them. Here the
-    scrollbars describe the extent and `paintEvent` reads only what shows.
+    item per tile, and there can be a third of a million of them. The
+    scrollbars are hidden and do the bookkeeping only -- what you get is a map
+    that moves under the hand, which is how anyone who has used a map expects
+    it to work.
     """
 
     hovered = Signal(str)
+    #: Wheel or double-click: how many levels, and the point to keep still.
+    zoom_requested = Signal(int, object)
 
     def __init__(self) -> None:
         super().__init__()
@@ -64,9 +68,17 @@ class TileCanvas(QAbstractScrollArea):
         # open is only a millisecond, but at sixty repaints a second against a
         # library on an external disk that millisecond is the frame.
         self._catalogue: Catalogue | None = None
+        #: Where a drag started, and the scroll offsets it started from.
+        self._drag_from: QPoint | None = None
+        self._drag_scroll = (0, 0)
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
         self.viewport().setBackgroundRole(self.backgroundRole())
+        self.viewport().setCursor(Qt.OpenHandCursor)
+        # The map is dragged, not scrolled. The bars still carry the offsets,
+        # they are simply not something to aim at.
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
     # -- what is being shown ------------------------------------------------
 
@@ -127,6 +139,25 @@ class TileCanvas(QAbstractScrollArea):
         super().resizeEvent(event)
         self._resize_scrollbars()
 
+    def _origin(self) -> tuple[int, int]:
+        """Where the map's top-left corner sits in the viewport.
+
+        Every conversion between pixels and tiles goes through this, so a map
+        smaller than the window can be centred in one place rather than in
+        four that have to agree.
+        """
+        if self.extent is None:
+            return 0, 0
+        min_x, max_x, min_y, max_y = self.extent
+        width = (max_x - min_x + 1) * TILE
+        height = (max_y - min_y + 1) * TILE
+        view = self.viewport()
+        x = ((view.width() - width) // 2 if width < view.width()
+             else -self.horizontalScrollBar().value())
+        y = ((view.height() - height) // 2 if height < view.height()
+             else -self.verticalScrollBar().value())
+        return x, y
+
     # -- reading tiles ------------------------------------------------------
 
     def _pixmap(self, x: int, y: int, relpath: str) -> QPixmap | None:
@@ -147,12 +178,11 @@ class TileCanvas(QAbstractScrollArea):
         if self.extent is None:
             return None
         min_x, max_x, min_y, max_y = self.extent
-        left = self.horizontalScrollBar().value()
-        top = self.verticalScrollBar().value()
-        x_from = min_x + left // TILE
-        y_from = min_y + top // TILE
-        x_to = min_x + (left + self.viewport().width()) // TILE
-        y_to = min_y + (top + self.viewport().height()) // TILE
+        ox, oy = self._origin()
+        x_from = min_x + (-ox) // TILE
+        y_from = min_y + (-oy) // TILE
+        x_to = min_x + (self.viewport().width() - ox) // TILE
+        y_to = min_y + (self.viewport().height() - oy) // TILE
         rows = (max(min_y, y_from), min(max_y, y_to))
         if self.flip_rows:
             # Reading bottom-up: the rows on screen are mirrored in the extent.
@@ -172,8 +202,7 @@ class TileCanvas(QAbstractScrollArea):
             return
 
         min_x, max_x, min_y, max_y = self.extent
-        left = self.horizontalScrollBar().value()
-        top = self.verticalScrollBar().value()
+        ox, oy = self._origin()
         catalogue = self._open()
         if catalogue is None:
             return
@@ -186,8 +215,8 @@ class TileCanvas(QAbstractScrollArea):
             if pixmap is None:
                 continue
             row = (min_y + max_y - y) if self.flip_rows else y
-            px = (x - min_x) * TILE - left
-            py = (row - min_y) * TILE - top
+            px = ox + (x - min_x) * TILE
+            py = oy + (row - min_y) * TILE
             painter.drawPixmap(QRect(px, py, TILE, TILE), pixmap)
 
     # -- telling you what you are looking at --------------------------------
@@ -196,21 +225,85 @@ class TileCanvas(QAbstractScrollArea):
         if self.extent is None:
             return None
         min_x, max_x, min_y, max_y = self.extent
-        x = min_x + (self.horizontalScrollBar().value() + px) // TILE
-        row = min_y + (self.verticalScrollBar().value() + py) // TILE
+        ox, oy = self._origin()
+        x = min_x + (px - ox) // TILE
+        row = min_y + (py - oy) // TILE
         y = (min_y + max_y - row) if self.flip_rows else row
         if not (min_x <= x <= max_x and min_y <= y <= max_y):
             return None
         return x, y
 
+    # -- moving about -------------------------------------------------------
+    # Zooming works in tile coordinates rather than pixels, because a tile at
+    # z covers exactly four at z+1 whatever the extents are. Pixel space does
+    # not scale so tidily: each zoom's extent is measured separately and its
+    # top-left corner is wherever the map happens to start.
+
+    def tile_point_at(self, px: int, py: int) -> tuple[float, float] | None:
+        """The fractional tile coordinate under a point in the viewport."""
+        if self.extent is None:
+            return None
+        min_x, max_x, min_y, max_y = self.extent
+        ox, oy = self._origin()
+        fx = min_x + (px - ox) / TILE
+        row = min_y + (py - oy) / TILE
+        fy = (min_y + max_y + 1 - row) if self.flip_rows else row
+        return fx, fy
+
+    def focus_on_tile(self, fx: float, fy: float, px: int, py: int) -> None:
+        """Scroll so that tile coordinate lands under that point."""
+        if self.extent is None:
+            return
+        min_x, max_x, min_y, max_y = self.extent
+        row = (min_y + max_y + 1 - fy) if self.flip_rows else fy
+        self.horizontalScrollBar().setValue(int((fx - min_x) * TILE) - px)
+        self.verticalScrollBar().setValue(int((row - min_y) * TILE) - py)
+        self.viewport().update()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        if event.button() == Qt.LeftButton:
+            self._drag_from = event.position().toPoint()
+            self._drag_scroll = (
+                self.horizontalScrollBar().value(),
+                self.verticalScrollBar().value(),
+            )
+            self.viewport().setCursor(Qt.ClosedHandCursor)
+
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt's name
         position = event.position().toPoint()
+        if self._drag_from is not None:
+            # The map follows the hand: drag right, the view moves left.
+            start_h, start_v = self._drag_scroll
+            self.horizontalScrollBar().setValue(
+                start_h - (position.x() - self._drag_from.x()))
+            self.verticalScrollBar().setValue(
+                start_v - (position.y() - self._drag_from.y()))
+            self.viewport().update()
+            return
+
         where = self.tile_at(position.x(), position.y())
         if where is None or self.root is None:
             self.hovered.emit("")
             return
         x, y = where
         self.hovered.emit(self.describe(x, y))
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        if event.button() == Qt.LeftButton:
+            self._drag_from = None
+            self.viewport().setCursor(Qt.OpenHandCursor)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        """Zoom, rather than scroll. A map zooms under the wheel."""
+        steps = event.angleDelta().y()
+        if not steps:
+            return
+        self.zoom_requested.emit(1 if steps > 0 else -1, event.position().toPoint())
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        if event.button() == Qt.LeftButton:
+            self.zoom_requested.emit(1, event.position().toPoint())
 
     def describe(self, x: int, y: int) -> str:
         """Where this tile's bytes actually are, which is the useful part."""
@@ -246,14 +339,14 @@ class PreviewTab(QWidget):
     def _build(self) -> None:
         outer = QVBoxLayout(self)
 
-        outer.addWidget(
-            QLabel(
-                "The archive drawn as a map. A version shows its whole map, "
-                "not only the tiles that changed in it — on disk most of them "
-                "belong to an earlier version, and the catalogue is what knows "
-                "which."
-            )
+        blurb = QLabel(
+            "The archive drawn as a map: drag to move, scroll to zoom. A "
+            "version shows its whole map, not only the tiles that changed in "
+            "it — on disk most of them belong to an earlier version, and the "
+            "catalogue is what knows which."
         )
+        blurb.setWordWrap(True)
+        outer.addWidget(blurb)
 
         chooser = QHBoxLayout()
         self.park_combo = QComboBox()
@@ -283,6 +376,7 @@ class PreviewTab(QWidget):
 
         self.canvas = TileCanvas()
         self.canvas.hovered.connect(self._on_hover)
+        self.canvas.zoom_requested.connect(self._zoom_by)
         outer.addWidget(self.canvas, 1)
 
         self.status = QLabel("")
@@ -432,6 +526,32 @@ class PreviewTab(QWidget):
             f"z{zoom}: {held:,} tiles over {across} x {down}  "
             f"(x {min_x}-{max_x}, y {min_y}-{max_y})"
         )
+
+    @Slot(int, object)
+    def _zoom_by(self, steps: int, at) -> None:
+        """Zoom a level, keeping whatever is under the pointer under it.
+
+        The tile coordinate below the cursor is read before the level
+        changes, scaled by the factor between the two levels -- a tile at z
+        is four at z+1 -- and put back under the same pixel afterwards. Zoom
+        anchored on the window's corner instead, and the thing you were
+        looking at slides away every time you turn the wheel.
+        """
+        count = self.zoom_combo.count()
+        if count == 0:
+            return
+        index = self.zoom_combo.currentIndex()
+        target = max(0, min(count - 1, index + steps))
+        if target == index:
+            return
+
+        before = self.canvas.tile_point_at(at.x(), at.y())
+        factor = 2 ** (self.zoom_combo.itemData(target) - self.zoom_combo.itemData(index))
+        self.zoom_combo.setCurrentIndex(target)   # redraws at the new level
+        if before is not None:
+            self.canvas.focus_on_tile(
+                before[0] * factor, before[1] * factor, at.x(), at.y()
+            )
 
     @Slot(bool)
     def _flip_changed(self, flip: bool) -> None:
