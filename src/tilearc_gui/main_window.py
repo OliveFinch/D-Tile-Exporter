@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Slot
+from PySide6.QtCore import Signal, Slot
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -11,18 +11,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tilearc.workspace import save_now
+
 from . import APP_NAME, DEFAULT_CONFIG_URL
 from .context import AppContext
 from .doctor_tab import DoctorTab
 from .download_tab import DownloadTab
-from .library_source import LibrarySource
+from .library_source import LibrarySource, work_folder
 from .library_tab import LibraryTab
 from .pickers import choose_directory
 from .preview_tab import PreviewTab
 from .verify_tab import VerifyTab
+from .workers import run_async
 
 
 class MainWindow(QMainWindow):
+    save_progress = Signal(str)
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(APP_NAME)
@@ -75,6 +80,16 @@ class MainWindow(QMainWindow):
         )
         row.addWidget(self.library_label, 1)
 
+        self.save_button = QPushButton("Save to library")
+        self.save_button.setToolTip(
+            "Some of this library is still only on this computer. Moves it to "
+            "the library's own drive."
+        )
+        self.save_button.clicked.connect(self._save_to_library)
+        self.save_button.hide()
+        row.addWidget(self.save_button)
+        self.save_progress.connect(self.library_label.setText)
+
         choose = QPushButton("Choose library…")
         choose.clicked.connect(self._choose_library)
         row.addWidget(choose)
@@ -91,10 +106,39 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _library_changed(self, root) -> None:
         self.library_label.setText(str(root) if root else "none chosen")
+        self._offer_save()
+
+    def _offer_save(self) -> None:
+        self.save_button.setVisible(self.library.unsaved)
+
+    @Slot()
+    def _save_to_library(self) -> None:
+        if self.library.busy or self.library.root is None:
+            return
+        root, base = self.library.root, work_folder()
+        self.library.busy = True
+        self.save_button.setEnabled(False)
+        self.download_tab.setEnabled(False)
+
+        def finish(message: str) -> None:
+            self.library.busy = False
+            self.save_button.setEnabled(True)
+            self.download_tab.setEnabled(True)
+            self.library_label.setText(message)
+            self._offer_save()
+
+        run_async(
+            lambda: save_now(root, base, busy=self.save_progress.emit),
+            lambda settled: finish(
+                str(root) if settled.saved else
+                f"{root} — not saved: {settled.reason}"),
+            lambda error: finish(f"{root} — not saved: {error}"),
+        )
 
     @Slot(object)
     def _library_written(self, root) -> None:
         self.library.set_root(root)
+        self._offer_save()
         self.library_tab.reload()
         self.preview_tab.reload()
 

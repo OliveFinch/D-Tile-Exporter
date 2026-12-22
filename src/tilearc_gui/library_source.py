@@ -17,15 +17,32 @@ thread is lost if they share one.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QSettings, Signal
+from PySide6.QtCore import QObject, QSettings, QStandardPaths, Signal
 
 from tilearc.library import CATALOGUE_NAME, Catalogue
+from tilearc.workspace import Workspace
 
 #: Where the chosen folder is remembered. Qt puts this somewhere sensible per
 #: platform from the organisation and application names set in `app`.
 SETTINGS_KEY = "library/root"
+
+
+def work_folder() -> Path:
+    """Where jobs work: this app's own folder, on the computer's own drive.
+
+    Application Support on a Mac, and deliberately not a caches folder. Between
+    a download and its catalogue reaching the library, this is the only record
+    of it, and the system empties caches when it wants the space.
+    """
+    override = os.environ.get("TILEARC_WORK_FOLDER")
+    if override:
+        return Path(override)
+    return Path(
+        QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)
+    ) / "Working files"
 
 
 class LibrarySource(QObject):
@@ -36,6 +53,8 @@ class LibrarySource(QObject):
     def __init__(self) -> None:
         super().__init__()
         self._root: Path | None = None
+        #: True while a job is writing to the library.
+        self.busy = False
 
     @property
     def root(self) -> Path | None:
@@ -43,7 +62,7 @@ class LibrarySource(QObject):
 
     @property
     def has_catalogue(self) -> bool:
-        return self._root is not None and (self._root / CATALOGUE_NAME).is_file()
+        return self._root is not None and holds_catalogue(self._root)
 
     def set_root(self, root: Path | str | None, *, remember: bool = True) -> None:
         resolved = Path(root).expanduser() if root else None
@@ -81,6 +100,32 @@ class LibrarySource(QObject):
         if not self.has_catalogue:
             return None
         try:
-            return Catalogue(self._root)
+            return open_library(self._root)
         except Exception:
             return None
+
+    @property
+    def unsaved(self) -> bool:
+        """This computer has work the library's drive has not been given."""
+        if self._root is None:
+            return False
+        workspace = Workspace.find(self._root, work_folder())
+        return workspace is not None and workspace.unsaved
+
+
+def holds_catalogue(root: Path) -> bool:
+    return (
+        (Path(root) / CATALOGUE_NAME).is_file()
+        or Workspace.find(root, work_folder()) is not None
+    )
+
+
+def open_library(root: Path, *, to_change: bool = False) -> Catalogue:
+    """The catalogue to use for this library: this computer's copy of it if
+    that is current, and the library's own if not."""
+    workspace = Workspace.find(root, work_folder())
+    if workspace is None:
+        return Catalogue(root)
+    if to_change:
+        workspace.mark_unsaved()
+    return workspace.open_catalogue()

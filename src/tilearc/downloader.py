@@ -162,6 +162,7 @@ class Downloader:
         #: tile, and a guard so a check never nests inside itself.
         self._unchanged_since_check = 0
         self._verifying_unchanged = False
+        self._said_waiting = False
 
     # -- helpers -----------------------------------------------------------
 
@@ -433,6 +434,7 @@ class Downloader:
         attempts = 0
 
         while not self._stop.is_set():
+            await self._wait_for_room()
             attempts += 1
             await limiter.acquire()
             try:
@@ -546,6 +548,29 @@ class Downloader:
                 return  # stop was set while waiting
             except asyncio.TimeoutError:
                 continue
+
+    async def _wait_for_room(self) -> None:
+        """Hold off while the library's drive catches up.
+
+        Only a writer that hands files on to somewhere slower says it is
+        congested; the rest have finished by the time they return.
+        """
+        if not getattr(self.writer, "congested", False):
+            self._said_waiting = False
+            return
+        if not self._said_waiting:
+            self._said_waiting = True
+            self.log(
+                "Pausing: this computer is holding as many tiles as it should "
+                "until the library's drive catches up."
+            )
+        while getattr(self.writer, "congested", False) and not self._stop.is_set():
+            await asyncio.sleep(0.2)
+
+    @property
+    def hurried(self) -> bool:
+        """A stop was asked for twice: do not wait for anything."""
+        return self._hard_stop.is_set()
 
     def _retry_delay(self, response: httpx.Response | None, status: int, attempts: int) -> float:
         if response is not None and status == 429:

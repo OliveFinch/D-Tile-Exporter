@@ -113,6 +113,8 @@ class DownloadWorker(QObject):
     progressed = Signal(dict)
     logged = Signal(str)
     resumed = Signal(dict)
+    #: Copying to or from the library's drive: work, but no tiles to count.
+    busy = Signal(str)
     finished = Signal(object)
     failed = Signal(str)
 
@@ -122,6 +124,7 @@ class DownloadWorker(QObject):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._downloader: Downloader | None = None
         self._stop_requested = False
+        request.cancelled = lambda: self._stop_requested
 
     @Slot()
     def run(self) -> None:  # pragma: no cover - exercised through the UI
@@ -138,6 +141,7 @@ class DownloadWorker(QObject):
                     log=self.logged.emit,
                     on_resume=self.resumed.emit,
                     on_downloader=self._capture_downloader,
+                    on_busy=self.busy.emit,
                 )
             )
         except Exception as exc:
@@ -182,6 +186,8 @@ class ChainWorker(QObject):
     progressed = Signal(dict)
     logged = Signal(str)
     resumed = Signal(dict)
+    #: Copying to or from the library's drive: work, but no tiles to count.
+    busy = Signal(str)
     finished = Signal(object)
     failed = Signal(str)
 
@@ -191,6 +197,7 @@ class ChainWorker(QObject):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._downloader = None
         self._stop_requested = False
+        request.cancelled = lambda: self._stop_requested
 
     @Slot()
     def run(self) -> None:  # pragma: no cover - exercised through the UI
@@ -211,6 +218,7 @@ class ChainWorker(QObject):
                     log=self.logged.emit,
                     on_resume=self.resumed.emit,
                     on_downloader=self._capture_downloader,
+                    on_busy=self.busy.emit,
                 )
             )
         except Exception as exc:

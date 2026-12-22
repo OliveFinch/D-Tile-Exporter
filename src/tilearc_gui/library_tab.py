@@ -30,15 +30,14 @@ from PySide6.QtWidgets import (
 
 from tilearc.library import (
     CATALOGUE_NAME,
-    Catalogue,
     audit_library,
-    compact_catalogue,
     human_saving,
     tidy_library,
 )
 from tilearc.versiondate import version_date, version_sort_key
 
 from .formatting import human_bytes
+from .library_source import holds_catalogue, open_library
 from .pickers import dropped_directory
 from .workers import run_async
 
@@ -182,11 +181,25 @@ class LibraryTab(QWidget):
         """Walk the tree against the catalogue, then offer to clear the litter."""
         if self.root is None:
             return
+        if self.library.busy:
+            # A tile being written is indistinguishable from one left behind.
+            self.summary.setText(
+                "A download is writing to this library. Check it once that has finished."
+            )
+            return
         self.check_button.setEnabled(False)
         self.summary.setText("Checking every file against the catalogue…")
         root = self.root
+
+        def check():
+            catalogue = open_library(root)
+            try:
+                return audit_library(root, catalogue)
+            finally:
+                catalogue.close()
+
         run_async(
-            lambda: audit_library(root),
+            check,
             self._checked,
             self._check_failed,
         )
@@ -226,7 +239,7 @@ class LibraryTab(QWidget):
             )
         self.summary.setText("<br>".join(lines))
 
-        if not audit.removable:
+        if not audit.removable or self.library.busy:
             return
         answer = QMessageBox.question(
             self,
@@ -240,15 +253,16 @@ class LibraryTab(QWidget):
             QMessageBox.Yes | QMessageBox.Cancel,
             QMessageBox.Cancel,
         )
-        if answer != QMessageBox.Yes:
+        if answer != QMessageBox.Yes or self.library.busy:
             return
+        # Files only. Nothing leaves the catalogue here, so there is nothing
+        # for compacting it to give back.
         freed = tidy_library(audit)
-        freed += compact_catalogue(self.root)
         # No reload: everything removed was unreferenced, so not one number in
         # the table above can have changed. Re-reading would only wipe this.
         self.summary.setText(
             f"<b>Tidied.</b> {human_bytes(freed)} given back from "
-            f"{audit.removable:,} file(s) and the catalogue."
+            f"{audit.removable:,} file(s)."
         )
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt's name
@@ -393,7 +407,7 @@ class LibraryTab(QWidget):
             return
         # Opening a catalogue creates one, so a mistyped folder would otherwise
         # leave an empty database behind and answer "not in this library".
-        if not (self.root / CATALOGUE_NAME).is_file():
+        if not holds_catalogue(self.root):
             self.found.setText(f"No {CATALOGUE_NAME} in {self.root}.")
             return
         try:
@@ -408,7 +422,7 @@ class LibraryTab(QWidget):
             return
         mode = self.q_mode.text().strip()
 
-        catalogue = Catalogue(self.root)
+        catalogue = open_library(self.root)
         try:
             path = catalogue.resolve(park, version, z, x, y, mode)
         finally:

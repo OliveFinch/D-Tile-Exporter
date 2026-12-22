@@ -2612,3 +2612,189 @@ def test_the_stop_button_resets_for_the_next_job(qapp, context):
     tab._teardown()
     assert tab.stop_button.text() == "Stop"
     assert not tab._stopping
+
+
+# ---------------------------------------------------------------------------
+# noticing a job that has stopped dead
+# ---------------------------------------------------------------------------
+
+
+def test_a_stalled_job_is_called_out(qapp, context):
+    """Ten hours and thirty tiles, with no error anywhere, is what this is for."""
+    import time
+
+    from tilearc_gui import download_tab as module
+
+    tab = DownloadTab(context)
+    tab._thread = object()                      # as a running job leaves it
+    tab._last_progress = time.monotonic() - (module.STALL_AFTER + 5)
+
+    tab._check_stall()
+    log = tab.log.toPlainText()
+    assert "No tile has completed" in log
+    assert "stuck rather than slow" in tab.progress_label.text()
+    assert "gone to sleep" in log, "name the usual cause"
+    assert "resumes" in log, "and say nothing is lost"
+
+
+def test_a_job_that_is_merely_slow_is_left_alone(qapp, context):
+    import time
+
+    from tilearc_gui import download_tab as module
+
+    tab = DownloadTab(context)
+    tab._thread = object()
+    tab._last_progress = time.monotonic() - (module.STALL_AFTER - 10)
+    tab._check_stall()
+    assert tab.log.toPlainText() == ""
+
+
+def test_the_stall_is_not_repeated_every_fifteen_seconds(qapp, context):
+    import time
+
+    from tilearc_gui import download_tab as module
+
+    tab = DownloadTab(context)
+    tab._thread = object()
+    tab._last_progress = time.monotonic() - (module.STALL_AFTER + 5)
+
+    tab._check_stall()
+    first = tab.log.toPlainText()
+    tab._check_stall()
+    assert tab.log.toPlainText() == first, "once, then not again for a while"
+
+
+def test_progress_clears_the_stall(qapp, context):
+    import time
+
+    from tilearc_gui import download_tab as module
+
+    tab = DownloadTab(context)
+    tab._thread = object()
+    tab._last_progress = time.monotonic() - (module.STALL_AFTER + 5)
+    tab._check_stall()
+    tab.log.clear()
+
+    tab._on_progress({"total": 10, "done": 1, "ok": 1, "missing": 0, "failed": 0,
+                      "skipped": 0, "bytes": 100, "elapsed": 1.0})
+    tab._check_stall()
+    assert tab.log.toPlainText() == "", "a tile arrived; nothing is wrong"
+
+
+def test_nothing_is_watched_once_the_job_is_over(qapp, context):
+    import time
+
+    from tilearc_gui import download_tab as module
+
+    tab = DownloadTab(context)
+    tab._thread = None
+    tab._last_progress = time.monotonic() - (module.STALL_AFTER + 600)
+    tab._check_stall()
+    assert tab.log.toPlainText() == ""
+
+
+# ---------------------------------------------------------------------------
+# working on this computer, keeping results on the library's drive
+# ---------------------------------------------------------------------------
+
+
+def _unsaved_library(root, work):
+    """A library whose newest version has not left this computer yet."""
+    from tilearc.library import LibraryWriter
+    from tilearc.workspace import Delivery, Workspace
+    from test_library import plan_for
+
+    workspace = Workspace.prepare(root, work)
+    writer = LibraryWriter(
+        root, plan_for("47"), catalogue=workspace.open_catalogue(),
+        delivery=Delivery(workspace),  # never started, so nothing is moved
+    )
+    writer.open()
+    writer.write_tile(11, 0, 0, "", _solid_jpeg())
+    writer.finalize({}, complete=True)
+    writer.catalogue.close()
+    return workspace
+
+
+def _solid_jpeg() -> bytes:
+    from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+    from PySide6.QtGui import QColor, QImage
+
+    image = QImage(256, 256, QImage.Format_RGB32)
+    image.fill(QColor(200, 30, 30))
+    data = QByteArray()
+    buffer = QBuffer(data)
+    buffer.open(QIODevice.WriteOnly)
+    image.save(buffer, "JPG")
+    return bytes(data)
+
+
+def test_a_tile_still_on_this_computer_can_be_previewed(qapp, tmp_path, work_folder):
+    from tilearc_gui.preview_tab import TileCanvas
+
+    root = tmp_path / "library"
+    _unsaved_library(root, work_folder)
+    assert not list(root.rglob("*.jpg"))
+
+    canvas = TileCanvas()
+    canvas.show_layer(root, "wdw", "47", "", 11, (0, 0, 0, 0))
+    assert canvas._pixmap(0, 0, "wdw/47/11/0/0.jpg") is not None
+
+
+def test_saving_is_offered_only_while_something_is_unsaved(qapp, tmp_path, work_folder, monkeypatch):
+    from tilearc.library import audit_library
+    from tilearc_gui.main_window import MainWindow
+
+    root = tmp_path / "library"
+    _unsaved_library(root, work_folder)
+    monkeypatch.setattr("tilearc_gui.main_window.LibrarySource.restore", lambda self: None)
+    window = MainWindow()
+    window.library.set_root(root, remember=False)
+    assert not window.save_button.isHidden()
+
+    window.save_button.click()
+    assert window.library.busy
+    drain(qapp)
+    assert not window.library.busy
+    assert window.save_button.isHidden()
+    assert window.library_label.text() == str(root)
+    assert len(list(root.rglob("*.jpg"))) == 1
+    assert audit_library(root).tidy
+    window.close()
+
+
+def test_the_file_check_waits_for_a_download(qapp, tmp_path, work_folder):
+    """Mid-download, a tile just delivered looks exactly like an orphan."""
+    from tilearc_gui.library_source import LibrarySource
+    from tilearc_gui.library_tab import LibraryTab
+
+    source = LibrarySource()
+    tab = LibraryTab(source)
+    source.set_root(tmp_path, remember=False)
+    source.busy = True
+    tab._check_files()
+    assert "once that has finished" in tab.summary.text()
+
+
+def test_copying_the_catalogue_is_not_mistaken_for_a_stall(qapp, context):
+    import time
+
+    from tilearc_gui import download_tab as module
+
+    tab = DownloadTab(context)
+    tab._thread = object()
+    tab._last_progress = time.monotonic() - (module.STALL_AFTER + 5)
+    tab._on_busy("Saving the catalogue to the library — 40%")
+    tab._check_stall()
+    assert tab.log.toPlainText() == ""
+    assert "40%" in tab.progress_label.text()
+    tab._thread = None
+
+
+def test_an_unfinished_save_says_where_things_are(qapp, context):
+    from tilearc.workspace import Settled
+
+    tab = DownloadTab(context)
+    tab._note_settled(Settled(False, 1234, "the library's drive is not answering"))
+    text = tab.log.toPlainText()
+    assert "1,234 tiles" in text and "safe" in text and "Save to library" in text
