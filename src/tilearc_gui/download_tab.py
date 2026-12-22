@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, Signal, Slot
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -70,6 +71,14 @@ ROUTE_CHOICES = [
 #: Above this the UI says something; the library caps hard elsewhere.
 LARGE_JOB_TILES = 100_000
 
+#: How long with no tile completing before the window says so, and how often
+#: it says it again. A job writing to a drive that has gone to sleep stops
+#: dead without an error, and the only way anyone found out was by coming back
+#: hours later -- so the watching is done here, on the window's own thread,
+#: which keeps running even when the download's has stopped.
+STALL_AFTER = 120.0
+STALL_REPEAT = 300.0
+
 
 class DownloadTab(QWidget):
     #: A library root that has just been written to, so the Library tab can
@@ -93,6 +102,12 @@ class DownloadTab(QWidget):
 
         #: True once a stop has been asked for, so a second press escalates.
         self._stopping = False
+        #: When a tile last completed, and when a stall was last reported.
+        self._last_progress = 0.0
+        self._stall_said = 0.0
+        self._stall_timer = QTimer(self)
+        self._stall_timer.setInterval(15_000)
+        self._stall_timer.timeout.connect(self._check_stall)
         self._thread: QThread | None = None
         self._worker: DownloadWorker | None = None
         # Bumped on every load so a slow reply from a source the user has
@@ -948,6 +963,7 @@ class DownloadTab(QWidget):
         self._worker.failed.connect(self._on_failed)
 
         self._thread.start()
+        self._watch_for_stalls()
         self._refresh_buttons()
 
     def _confirm_rehosted(self) -> bool:
@@ -1113,6 +1129,7 @@ class DownloadTab(QWidget):
         self._worker.finished.connect(self._on_chain_finished)
         self._worker.failed.connect(self._on_failed)
         self._thread.start()
+        self._watch_for_stalls()
         self._refresh_buttons()
 
     @Slot(object)
@@ -1384,8 +1401,45 @@ class DownloadTab(QWidget):
             )
         self._worker.stop()
 
+    def _watch_for_stalls(self) -> None:
+        self._last_progress = time.monotonic()
+        self._stall_said = 0.0
+        self._stall_timer.start()
+
+    @Slot()
+    def _check_stall(self) -> None:
+        """Say when nothing has completed for a while.
+
+        Deliberately on the UI thread rather than in the download itself: the
+        thing most likely to wedge a job is a blocking write to a drive that
+        has stopped answering, and that takes the download's whole event loop
+        with it. A watchdog living there would be just as stuck.
+        """
+        if self._thread is None or not self._last_progress:
+            return
+        quiet = time.monotonic() - self._last_progress
+        if quiet < STALL_AFTER:
+            return
+        if self._stall_said and time.monotonic() - self._stall_said < STALL_REPEAT:
+            return
+        self._stall_said = time.monotonic()
+        self.progress_label.setText(
+            f"Nothing has completed for {human_duration(quiet)} — the job may be "
+            f"stuck rather than slow."
+        )
+        self._note(
+            f"No tile has completed for {human_duration(quiet)}. This is a stall, "
+            f"not slow going: a job writing to a drive that has gone to sleep or "
+            f"dropped off stops where it stands, with no error. Stop may not "
+            f"answer either — press it twice, and quit the app if that does "
+            f"nothing. Everything already downloaded is on disk and the job "
+            f"resumes."
+        )
+
     @Slot(dict)
     def _on_progress(self, snapshot: dict) -> None:
+        self._last_progress = time.monotonic()
+        self._stall_said = 0.0
         total = snapshot["total"] or 1
         done = snapshot["done"]
         self.progress_bar.setValue(int(done / total * 100))
@@ -1454,6 +1508,8 @@ class DownloadTab(QWidget):
         self._teardown()
 
     def _teardown(self) -> None:
+        self._stall_timer.stop()
+        self._last_progress = 0.0
         self._stopping = False
         self.stop_button.setText("Stop")
         if self._thread is not None:

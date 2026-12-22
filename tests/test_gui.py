@@ -2612,3 +2612,82 @@ def test_the_stop_button_resets_for_the_next_job(qapp, context):
     tab._teardown()
     assert tab.stop_button.text() == "Stop"
     assert not tab._stopping
+
+
+# ---------------------------------------------------------------------------
+# noticing a job that has stopped dead
+# ---------------------------------------------------------------------------
+
+
+def test_a_stalled_job_is_called_out(qapp, context):
+    """Ten hours and thirty tiles, with no error anywhere, is what this is for."""
+    import time
+
+    from tilearc_gui import download_tab as module
+
+    tab = DownloadTab(context)
+    tab._thread = object()                      # as a running job leaves it
+    tab._last_progress = time.monotonic() - (module.STALL_AFTER + 5)
+
+    tab._check_stall()
+    log = tab.log.toPlainText()
+    assert "No tile has completed" in log
+    assert "stuck rather than slow" in tab.progress_label.text()
+    assert "gone to sleep" in log, "name the usual cause"
+    assert "resumes" in log, "and say nothing is lost"
+
+
+def test_a_job_that_is_merely_slow_is_left_alone(qapp, context):
+    import time
+
+    from tilearc_gui import download_tab as module
+
+    tab = DownloadTab(context)
+    tab._thread = object()
+    tab._last_progress = time.monotonic() - (module.STALL_AFTER - 10)
+    tab._check_stall()
+    assert tab.log.toPlainText() == ""
+
+
+def test_the_stall_is_not_repeated_every_fifteen_seconds(qapp, context):
+    import time
+
+    from tilearc_gui import download_tab as module
+
+    tab = DownloadTab(context)
+    tab._thread = object()
+    tab._last_progress = time.monotonic() - (module.STALL_AFTER + 5)
+
+    tab._check_stall()
+    first = tab.log.toPlainText()
+    tab._check_stall()
+    assert tab.log.toPlainText() == first, "once, then not again for a while"
+
+
+def test_progress_clears_the_stall(qapp, context):
+    import time
+
+    from tilearc_gui import download_tab as module
+
+    tab = DownloadTab(context)
+    tab._thread = object()
+    tab._last_progress = time.monotonic() - (module.STALL_AFTER + 5)
+    tab._check_stall()
+    tab.log.clear()
+
+    tab._on_progress({"total": 10, "done": 1, "ok": 1, "missing": 0, "failed": 0,
+                      "skipped": 0, "bytes": 100, "elapsed": 1.0})
+    tab._check_stall()
+    assert tab.log.toPlainText() == "", "a tile arrived; nothing is wrong"
+
+
+def test_nothing_is_watched_once_the_job_is_over(qapp, context):
+    import time
+
+    from tilearc_gui import download_tab as module
+
+    tab = DownloadTab(context)
+    tab._thread = None
+    tab._last_progress = time.monotonic() - (module.STALL_AFTER + 600)
+    tab._check_stall()
+    assert tab.log.toPlainText() == ""
