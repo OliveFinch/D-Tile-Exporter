@@ -509,3 +509,43 @@ def test_vacuum_hands_back_what_deleting_rows_left_behind(tmp_path):
         catalogue.close()
 
     assert compact_catalogue(tmp_path) > 0
+
+
+def test_no_per_tile_lookup_reads_the_whole_park(tmp_path):
+    """Each of these runs once per tile, on the thread that is downloading.
+
+    Asked about a position without a version, SQLite picks the primary key and
+    can only use its first column, so it reads every row the park has. With 96
+    versions archived that is tens of millions of rows before every request,
+    and a job that managed thirty tiles overnight.
+    """
+    catalogue = Catalogue(tmp_path)
+    asked = []
+    catalogue.db.set_trace_callback(asked.append)
+    catalogue.unchanged_candidate("wdw", "", 11, 555, 853)
+    catalogue.find_existing("wdw", "", 11, 555, 853, "ab" * 32)
+    catalogue.first_seen("wdw", "", 11, 555, 853)
+    catalogue.settled("wdw", "1", "", 11, 555, 853)
+    catalogue.db.set_trace_callback(None)
+
+    lookups = [sql for sql in asked if sql.lstrip().startswith("SELECT")]
+    assert len(lookups) == 5
+    for sql in lookups:
+        for row in catalogue.db.execute(f"EXPLAIN QUERY PLAN {sql}"):
+            if row["detail"].startswith(("SEARCH", "SCAN")):
+                assert "y=?" in row["detail"], f"{row['detail']}\n{sql}"
+    catalogue.close()
+
+
+def test_a_jobs_resume_record_is_not_litter(tmp_path):
+    """It sits next to the version's folder, and tidying used to delete it."""
+    from tilearc.library import audit_library
+    from tilearc.state import default_state_path
+
+    write(tmp_path, "47", {(11, 0, 0): b"a"})
+    record = default_state_path(tmp_path / "wdw" / "47")
+    for path in (record, record.with_name(record.name + "-wal")):
+        path.write_bytes(b"resume")
+
+    audit = audit_library(tmp_path)
+    assert audit.orphans == [] and audit.partial == []

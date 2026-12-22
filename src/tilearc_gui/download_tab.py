@@ -72,8 +72,8 @@ ROUTE_CHOICES = [
 LARGE_JOB_TILES = 100_000
 
 #: How long with no tile completing before the window says so, and how often
-#: it says it again. A job writing to a drive that has gone to sleep stops
-#: dead without an error, and the only way anyone found out was by coming back
+#: it says it again. Anything that blocks the download's thread stops it dead
+#: without an error, and the only way anyone found out was by coming back
 #: hours later -- so the watching is done here, on the window's own thread,
 #: which keeps running even when the download's has stopped.
 STALL_AFTER = 120.0
@@ -1410,10 +1410,10 @@ class DownloadTab(QWidget):
     def _check_stall(self) -> None:
         """Say when nothing has completed for a while.
 
-        Deliberately on the UI thread rather than in the download itself: the
-        thing most likely to wedge a job is a blocking write to a drive that
-        has stopped answering, and that takes the download's whole event loop
-        with it. A watchdog living there would be just as stuck.
+        Deliberately on the UI thread rather than in the download itself:
+        whatever wedges a job -- a slow query, a drive that has stopped
+        answering -- does it by blocking the download's whole event loop, and
+        a watchdog living there would be just as stuck.
         """
         if self._thread is None or not self._last_progress:
             return
@@ -1428,12 +1428,11 @@ class DownloadTab(QWidget):
             f"stuck rather than slow."
         )
         self._note(
-            f"No tile has completed for {human_duration(quiet)}. This is a stall, "
-            f"not slow going: a job writing to a drive that has gone to sleep or "
-            f"dropped off stops where it stands, with no error. Stop may not "
-            f"answer either — press it twice, and quit the app if that does "
-            f"nothing. Everything already downloaded is on disk and the job "
-            f"resumes."
+            f"No tile has completed for {human_duration(quiet)}. That is a stall "
+            f"rather than slow going. If the library is on an external or "
+            f"network drive, check it has not gone to sleep or dropped off. "
+            f"Press Stop twice, and quit the app if that does nothing: "
+            f"everything already downloaded is kept and the job resumes."
         )
 
     @Slot(dict)

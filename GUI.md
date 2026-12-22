@@ -285,16 +285,9 @@ abandoned rather than waited out. Nothing already downloaded is lost either
 way; the job stays resumable.
 
 **If a job stops dead.** After two minutes with no tile completing, the
-window says so rather than sitting there looking busy. A job is not only ever
-slow: every tile is written straight to disk by the download thread, so a
-drive that goes to sleep or drops off its cable freezes that thread where it
-stands — no error, no failed count, nothing in the log. Stop will not answer
-either, because the stop is handed to the same frozen thread.
-
-If that happens: press Stop twice, and quit the app if that does nothing.
-Everything downloaded is already on disk and the job resumes where it left
-off. A library on an external drive is the usual setting for this, so it is
-worth stopping that drive from sleeping before a long run.
+window says so rather than sitting there looking busy. Press Stop twice, and
+quit the app if that does nothing: everything downloaded is already on disk
+and the job resumes where it left off.
 
 **A version the server no longer serves** stops the job early rather than
 grinding through it. A retired version times out rather than answering "no

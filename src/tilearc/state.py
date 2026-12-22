@@ -228,7 +228,10 @@ class JobState:
         )
 
 
+STATE_SUFFIX = ".tilearc-state.sqlite"
+
+
 def default_state_path(output: str | Path) -> Path:
     """State lives beside the output so a job and its resume data travel together."""
     output = Path(output)
-    return output.with_name(output.name + ".tilearc-state.sqlite")
+    return output.with_name(output.name + STATE_SUFFIX)

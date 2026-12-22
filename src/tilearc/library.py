@@ -49,6 +49,7 @@ from typing import Any, Iterable, Iterator
 
 from .manifest import MANIFEST_NAME, utcnow
 from .plan import JobPlan
+from .state import STATE_SUFFIX
 from .writers.base import TileWriter
 
 CATALOGUE_NAME = "catalogue.sqlite"
@@ -71,6 +72,12 @@ def archive_version(plan: JobPlan, snapshot_date: str | None = None) -> str:
 
 
 SCHEMA_VERSION = 1
+
+#: Named in any query that asks about one tile position without saying which
+#: version. Left to itself SQLite prefers the primary key, which starts
+#: (park, version, ...), so with no version to give it reads every row the park
+#: has -- once per tile, on the thread doing the downloading.
+_BY_POSITION = "tiles_by_content"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -249,6 +256,7 @@ class Catalogue:
         """
         return self.db.execute(
             "SELECT version, etag, sha256, bytes, stored_in, relpath FROM tiles "
+            f"INDEXED BY {_BY_POSITION} "
             "WHERE park=? AND mode=? AND z=? AND x=? AND y=? AND etag IS NOT NULL "
             "ORDER BY conditional ASC, fetched_at DESC LIMIT 1",
             (park, mode, z, x, y),
@@ -303,7 +311,8 @@ class Catalogue:
     def first_seen(self, park: str, mode: str, z: int, x: int, y: int) -> str | None:
         """The earliest archived version holding this tile, by archive order."""
         row = self.db.execute(
-            "SELECT version FROM tiles WHERE park=? AND mode=? AND z=? AND x=? AND y=? "
+            f"SELECT version FROM tiles INDEXED BY {_BY_POSITION} "
+            "WHERE park=? AND mode=? AND z=? AND x=? AND y=? "
             "ORDER BY fetched_at LIMIT 1",
             (park, mode, z, x, y),
         ).fetchone()
@@ -688,12 +697,17 @@ class LibraryAudit:
         return not self.removable and not self.missing
 
 
-#: Files in a library tree that are not tiles and must never be swept up.
-def _skipped_names() -> set[str]:
-    return {
-        CATALOGUE_NAME, f"{CATALOGUE_NAME}-wal", f"{CATALOGUE_NAME}-shm",
-        f"{CATALOGUE_NAME}-journal", MANIFEST_NAME,
-    }
+def _is_ours(name: str) -> bool:
+    """A file in a library tree that is not a tile and must never be swept up.
+
+    A job's resume record sits beside the version it belongs to, so it looks
+    like litter to anything that only knows about tiles.
+    """
+    return (
+        name == MANIFEST_NAME
+        or name.startswith(CATALOGUE_NAME)
+        or STATE_SUFFIX in name
+    )
 
 
 def audit_library(root: Path, catalogue: Catalogue | None = None) -> LibraryAudit:
@@ -717,11 +731,10 @@ def audit_library(root: Path, catalogue: Catalogue | None = None) -> LibraryAudi
         if owned:
             catalogue.close()
 
-    skip = _skipped_names()
     seen: set[str] = set()
     for folder, _dirs, names in os.walk(root):
         for name in names:
-            if name in skip:
+            if _is_ours(name):
                 continue
             path = Path(folder) / name
             try:
