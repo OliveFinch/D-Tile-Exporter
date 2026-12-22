@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 from tilearc.library import CATALOGUE_NAME, Catalogue
 from tilearc.versiondate import version_sort_key
 
+from .library_source import open_library
 from .pickers import dropped_directory
 
 #: Disney's tiles are 256px. The canvas draws them at their own size: this is
@@ -139,7 +140,7 @@ class TileCanvas(QAbstractScrollArea):
     def _open(self) -> Catalogue | None:
         if self._catalogue is None and self.root is not None:
             try:
-                self._catalogue = Catalogue(self.root)
+                self._catalogue = open_library(self.root)
             except Exception:
                 return None
         return self._catalogue
@@ -147,6 +148,12 @@ class TileCanvas(QAbstractScrollArea):
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt's name
         self._close_catalogue()
         super().closeEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        # Let go when out of sight. A job started from another tab may move to
+        # a newer copy of the catalogue, and this would go on showing the old.
+        self._close_catalogue()
+        super().hideEvent(event)
 
     def set_flip_rows(self, flip: bool) -> None:
         """Shanghai counts its rows up from the south (TMS), so its archive
@@ -200,7 +207,8 @@ class TileCanvas(QAbstractScrollArea):
         if hit is not None or key in self._cache:
             self._cache.move_to_end(key)
             return hit
-        pixmap = QPixmap(str(self.root / relpath)) if self.root else QPixmap()
+        catalogue = self._open()
+        pixmap = QPixmap(str(catalogue.locate(relpath))) if catalogue else QPixmap()
         value = None if pixmap.isNull() else pixmap
         self._cache[key] = value
         while len(self._cache) > CACHE_TILES:
@@ -483,6 +491,7 @@ class PreviewTab(QWidget):
 
     @Slot()
     def reload(self) -> None:
+        self.canvas._close_catalogue()
         catalogue = self._catalogue()
         if catalogue is None:
             self.status.setText(f"No {CATALOGUE_NAME} in this folder.")

@@ -28,7 +28,7 @@ from tilearc.config import ParkConfig, VersionEntry
 from tilearc.downloader import CONCURRENCY_WARN_THRESHOLD, DownloadOptions
 from tilearc.errors import QuotaError, TilearcError
 from tilearc.job import JobRequest
-from tilearc.library import CATALOGUE_NAME, Catalogue, archive_version
+from tilearc.library import archive_version
 from tilearc.plan import (
     DEFAULT_BYTES_PER_TILE,
     build_plan,
@@ -43,9 +43,10 @@ from tilearc.tdr import (
     load_credentials,
 )
 from tilearc.urls import build_source
+from tilearc.workspace import Workspace
 
 from .context import AppContext
-from .library_source import LibrarySource
+from .library_source import LibrarySource, holds_catalogue, open_library, work_folder
 from .formatting import human_bytes, human_duration
 from .pickers import choose_directory, choose_file, dropped_directory
 from .workers import ChainWorker, DownloadWorker, run_async
@@ -936,6 +937,7 @@ class DownloadTab(QWidget):
                 conditional=self.conditional.isChecked(),
             ),
             retry_missing=self.retry_missing.isChecked(),
+            workspace=work_folder(),
         )
 
         if not self._settle_state(request):
@@ -959,11 +961,13 @@ class DownloadTab(QWidget):
         self._worker.progressed.connect(self._on_progress)
         self._worker.logged.connect(self._note)
         self._worker.resumed.connect(self._on_resumed)
+        self._worker.busy.connect(self._on_busy)
         self._worker.finished.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
 
         self._thread.start()
         self._watch_for_stalls()
+        self.library.busy = True
         self._refresh_buttons()
 
     def _confirm_rehosted(self) -> bool:
@@ -1098,6 +1102,7 @@ class DownloadTab(QWidget):
             plan=plan,
             sources=sources,
             root=self.destination,
+            workspace=work_folder(),
             options=DownloadOptions(
                 concurrency=self.concurrency.value(),
                 rps=float(self.rps.value()),
@@ -1126,10 +1131,12 @@ class DownloadTab(QWidget):
         self._worker.progressed.connect(self._on_progress)
         self._worker.logged.connect(self._note)
         self._worker.resumed.connect(self._on_resumed)
+        self._worker.busy.connect(self._on_busy)
         self._worker.finished.connect(self._on_chain_finished)
         self._worker.failed.connect(self._on_failed)
         self._thread.start()
         self._watch_for_stalls()
+        self.library.busy = True
         self._refresh_buttons()
 
     @Slot(object)
@@ -1156,10 +1163,11 @@ class DownloadTab(QWidget):
                 f"never had them. Written to {outcome.root}"
             )
         self._note_unchanged(outcome.result)
+        self._note_settled(getattr(outcome, "settled", None))
         if saved:
             self._note(f"Not storing unchanged tiles twice saved {human_bytes(saved)}.")
-        self.library_written.emit(Path(self.destination))
         self._teardown()
+        self.library_written.emit(Path(self.destination))
 
     def _drop_believed_tiles(self) -> int:
         """Forget tiles recorded on the server's word, so they are asked again.
@@ -1172,10 +1180,10 @@ class DownloadTab(QWidget):
         if self.format_combo.currentData() != "library" or self.destination is None:
             return 0
         root = Path(self.destination)
-        if not (root / CATALOGUE_NAME).is_file():
+        if not holds_catalogue(root):
             return 0
         try:
-            catalogue = Catalogue(root)
+            catalogue = open_library(root, to_change=True)
         except Exception:
             return 0
         try:
@@ -1216,10 +1224,10 @@ class DownloadTab(QWidget):
         if self.destination is None or self.park is None:
             return None
         root = Path(self.destination)
-        if not (root / CATALOGUE_NAME).is_file():
+        if not holds_catalogue(root):
             return set()  # a library with nothing in it yet
         try:
-            catalogue = Catalogue(root)
+            catalogue = open_library(root)
         except Exception:
             return None
         try:
@@ -1349,6 +1357,10 @@ class DownloadTab(QWidget):
         ask about rather than to do quietly.
         """
         path = request.resolved_state_path()
+        if request.fmt == "library":
+            workspace = Workspace.find(request.resolved_output(), work_folder())
+            if workspace is not None and workspace.local_state(path).is_file():
+                path = workspace.local_state(path)
         if not path.is_file():
             return True
         try:
@@ -1463,6 +1475,29 @@ class DownloadTab(QWidget):
             f"failed {snapshot['failed']:,}"
         )
 
+    @Slot(str)
+    def _on_busy(self, message: str) -> None:
+        self._last_progress = time.monotonic()
+        self._stall_said = 0.0
+        self.progress_label.setText(message)
+
+    def _note_settled(self, settled) -> None:
+        """Say so when the job is over but the library does not have all of it."""
+        if settled is None:
+            return
+        if settled.saved:
+            self.progress_label.setText("Everything is saved to the library.")
+            return
+        held = (
+            f"{settled.waiting:,} tiles and the catalogue are"
+            if settled.waiting else "The tiles are there, but the catalogue is"
+        )
+        self._note(
+            f"Not everything is on the library's drive yet ({settled.reason}). "
+            f"{held} still on this computer, and safe. The next download takes "
+            f"it along, or press Save to library at the top of the window."
+        )
+
     @Slot(dict)
     def _on_resumed(self, counts: dict) -> None:
         self._note(
@@ -1496,20 +1531,26 @@ class DownloadTab(QWidget):
                 f"{outcome.missing:,} with no imagery. Written to {outcome.artefact}"
             )
         self._note_unchanged(outcome.result)
+        self._note_settled(getattr(outcome, "settled", None))
+        self._teardown()
         if self.format_combo.currentData() == "library" and self.destination:
             self.library_written.emit(Path(self.destination))
-        self._teardown()
 
     @Slot(str)
     def _on_failed(self, message: str) -> None:
-        self._note(f"Failed: {message}")
-        QMessageBox.warning(self, "Download failed", message)
+        if self._stopping:
+            # Stopped before there was a download to stop. Not a failure.
+            self._note(message)
+        else:
+            self._note(f"Failed: {message}")
+            QMessageBox.warning(self, "Download failed", message)
         self._teardown()
 
     def _teardown(self) -> None:
         self._stall_timer.stop()
         self._last_progress = 0.0
         self._stopping = False
+        self.library.busy = False
         self.stop_button.setText("Stop")
         if self._thread is not None:
             self._thread.quit()

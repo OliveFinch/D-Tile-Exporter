@@ -49,6 +49,7 @@ from .manifest import MANIFEST_NAME
 from .plan import JobPlan, ZoomPlan
 from .state import STATUS_DONE, JobState, _pack, default_state_path
 from .urls import TileSource
+from .workspace import open_workspace, settle
 
 
 @dataclass
@@ -111,11 +112,12 @@ class ChainWriter:
     bytes an earlier version already holds is recorded, not written again.
     """
 
-    def __init__(self, root: Path, plan: ChainPlan) -> None:
+    def __init__(self, root: Path, plan: ChainPlan, desk=None) -> None:
         self.root = Path(root)
+        self.delivery = desk[1] if desk else None
         self.plan = plan
         self.park = plan.park.park_id
-        self.catalogue = Catalogue(self.root)
+        self.catalogue = desk[0].open_catalogue() if desk else Catalogue(self.root)
         self._writers: dict[str, LibraryWriter] = {}
         self._labels = {v.code: v.label for v in plan.versions}
 
@@ -123,6 +125,10 @@ class ChainWriter:
         # Nothing up front: a version gets its directory and its `versions` row
         # the first time a tile is actually filed under it.
         pass
+
+    @property
+    def congested(self) -> bool:
+        return self.delivery is not None and self.delivery.congested
 
     def _writer(self, version: str) -> LibraryWriter:
         writer = self._writers.get(version)
@@ -134,7 +140,8 @@ class ChainWriter:
                 zooms=self.plan.zooms,
                 modes=self.plan.modes,
             )
-            writer = LibraryWriter(self.root, plan, catalogue=self.catalogue)
+            writer = LibraryWriter(
+                self.root, plan, catalogue=self.catalogue, delivery=self.delivery)
             writer.open()
             self._writers[version] = writer
         return writer
@@ -399,6 +406,9 @@ class ChainRequest:
     options: Any = None
     state_path: Path | None = None
     restart: bool = False
+    #: As on a JobRequest: where to work, and whether to stop before starting.
+    workspace: Path | None = None
+    cancelled: Any = lambda: False
 
     def resolved_state_path(self) -> Path:
         if self.state_path:
@@ -419,6 +429,7 @@ class ChainOutcome:
     resumed: bool
     coordinates_done: int
     error: BaseException | None = None
+    settled: Any = None
 
 
 async def run_chain(
@@ -428,8 +439,26 @@ async def run_chain(
     log=lambda _message: None,
     on_resume=None,
     on_downloader=None,
+    on_busy=lambda _message: None,
 ) -> ChainOutcome:
     """Archive every version of a park, coordinate by coordinate."""
+    desk = await open_workspace(
+        Path(request.root), request.workspace,
+        log=log, busy=on_busy, stopped=request.cancelled,
+    )
+    try:
+        return await _run_chain(
+            request, progress, desk, log=log, on_resume=on_resume,
+            on_downloader=on_downloader, on_busy=on_busy,
+        )
+    finally:
+        if desk is not None:
+            desk[1].stop()
+
+
+async def _run_chain(
+    request: ChainRequest, progress, desk, *, log, on_resume, on_downloader, on_busy,
+) -> ChainOutcome:
     from .downloader import DownloadOptions
     from .errors import TilearcError
 
@@ -437,8 +466,11 @@ async def run_chain(
     state_path = request.resolved_state_path()
     options = request.options or DownloadOptions()
 
-    writer = ChainWriter(Path(request.root), plan)
+    if desk is not None:
+        state_path = desk[0].bring_state(state_path)
+    writer = ChainWriter(Path(request.root), plan, desk)
     state = JobState(state_path)
+    state.before_flush = writer.catalogue.commit
 
     descriptor = {
         "park": plan.park.park_id,
@@ -479,13 +511,17 @@ async def run_chain(
     nothing_done = not result.fetched and not result.missing
     if error is not None and nothing_done:
         writer.abort()
-        writer.close()
         state.close()
+        writer.close()
         raise error
 
     writer.finalize(manifest, complete=complete)
-    writer.close()
     state.close()
+    writer.close()
+    settled = None
+    if desk is not None:
+        settled = await settle(
+            *desk, hurry=lambda: downloader.hurried, busy=on_busy)
 
     return ChainOutcome(
         result=result,
@@ -497,4 +533,5 @@ async def run_chain(
         resumed=resumed,
         coordinates_done=counts.get("done", 0),
         error=error,
+        settled=settled,
     )

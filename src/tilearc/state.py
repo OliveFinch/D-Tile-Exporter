@@ -21,7 +21,7 @@ import json
 import sqlite3
 import time
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
 from .errors import JobMismatchError
 
@@ -73,6 +73,11 @@ class JobState:
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(_SCHEMA)
         self._pending: list[tuple] = []
+        #: Called before tiles are recorded as done. Whatever else has to know
+        #: about them must be on disk first: a tile this says is finished is
+        #: never asked for again, so if the app is killed in between, "done
+        #: here, unheard of there" is a hole nothing would ever fill.
+        self.before_flush: Callable[[], None] | None = None
         self._last_commit = time.monotonic()
 
     # -- lifecycle ---------------------------------------------------------
@@ -166,6 +171,8 @@ class JobState:
     def flush(self) -> None:
         if not self._pending:
             return
+        if self.before_flush is not None:
+            self.before_flush()
         self.conn.executemany(
             "INSERT INTO tiles (z, x, y, mode, status, size, etag, sha256, attempts, updated) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
@@ -202,6 +209,23 @@ class JobState:
         cur = self.conn.execute("DELETE FROM tiles WHERE status = ?", (STATUS_MISSING,))
         self.conn.commit()
         return cur.rowcount
+
+    def forget_unknown(self, mode: str, known: set[tuple[int, int, int]]) -> int:
+        """Drop "done" tiles that are not in `known`, so they are asked again."""
+        self.flush()
+        lost = [
+            (z, x, y, mode)
+            for z, x, y in self.conn.execute(
+                "SELECT z, x, y FROM tiles WHERE mode = ? AND status = ?",
+                (mode, STATUS_DONE),
+            )
+            if (z, x, y) not in known
+        ]
+        self.conn.execute("BEGIN")
+        self.conn.executemany(
+            "DELETE FROM tiles WHERE z = ? AND x = ? AND y = ? AND mode = ?", lost)
+        self.conn.execute("COMMIT")
+        return len(lost)
 
     def total_bytes(self) -> int:
         self.flush()

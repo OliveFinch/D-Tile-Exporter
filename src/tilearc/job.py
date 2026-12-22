@@ -14,11 +14,13 @@ from typing import Callable, Mapping
 
 from .downloader import Downloader, DownloadOptions, DownloadResult
 from .errors import TilearcError
+from .library import LibraryWriter
 from .manifest import build_manifest, utcnow
 from .plan import JobPlan
 from .progress import Progress
 from .state import JobState, default_state_path
 from .urls import TileSource
+from .workspace import Settled, open_workspace, settle
 from .writers import build_writer, default_output
 
 
@@ -37,6 +39,11 @@ class JobRequest:
     #: For a park with no version history, the date this snapshot is filed
     #: under. Defaults to today.
     snapshot_date: str | None = None
+    #: A folder on this computer's own drive to work in, for a library job.
+    #: None works directly on the library's.
+    workspace: Path | None = None
+    #: Asked while copying a catalogue, before there is a downloader to stop.
+    cancelled: Callable[[], bool] = lambda: False
 
     def resolved_output(self) -> Path:
         return Path(self.output) if self.output else default_output(self.plan, self.fmt)
@@ -70,6 +77,8 @@ class JobOutcome:
     stopped_early: bool
     resumed: bool
     error: BaseException | None = None
+    #: Whether everything reached the library, when working on this computer.
+    settled: Settled | None = None
 
     @property
     def failed(self) -> int:
@@ -91,18 +100,50 @@ async def run_job(
     log: Callable[[str], None] = lambda _message: None,
     on_resume: Callable[[dict[str, int]], None] | None = None,
     on_downloader: Callable[[Downloader], None] | None = None,
+    on_busy: Callable[[str], None] = lambda _message: None,
 ) -> JobOutcome:
     """Download a plan and finalise the output.
 
     ``on_downloader`` receives the live :class:`Downloader` so a caller can
     keep a handle on it -- the GUI uses this to wire up its Stop button.
+    ``on_busy`` hears about copying to and from a library's drive, which has no
+    tiles to count.
     """
+    desk = None
+    if request.fmt == "library":
+        desk = await open_workspace(
+            request.resolved_output(), request.workspace,
+            log=log, busy=on_busy, stopped=request.cancelled,
+        )
+    try:
+        return await _run_job(
+            request, progress, desk, log=log, on_resume=on_resume,
+            on_downloader=on_downloader, on_busy=on_busy,
+        )
+    finally:
+        if desk is not None:
+            desk[1].stop()
+
+
+async def _run_job(
+    request: JobRequest, progress: Progress, desk, *,
+    log, on_resume, on_downloader, on_busy,
+) -> JobOutcome:
     plan = request.plan
     output = request.resolved_output()
     state_path = request.resolved_state_path()
     started_at = utcnow()
 
-    writer = build_writer(request.fmt, output, plan, snapshot_date=request.snapshot_date)
+    if desk is not None:
+        workspace, delivery = desk
+        state_path = workspace.bring_state(state_path)
+        writer = LibraryWriter(
+            output, plan, catalogue=workspace.open_catalogue(),
+            snapshot_date=request.snapshot_date, delivery=delivery,
+        )
+    else:
+        writer = build_writer(
+            request.fmt, output, plan, snapshot_date=request.snapshot_date)
     state = JobState(state_path)
 
     descriptor = {
@@ -118,6 +159,14 @@ async def run_job(
         cleared = state.clear_missing()
         if cleared:
             log(f"cleared {cleared:,} 'no imagery' records; they will be asked for again")
+    if isinstance(writer, LibraryWriter):
+        state.before_flush = writer.commit
+        if resumed:
+            for mode in plan.modes or [""]:
+                lost = state.forget_unknown(mode, writer.held(mode))
+                if lost:
+                    log(f"{lost:,} tiles were marked finished but are not in the "
+                        f"catalogue; they will be asked for again")
     if resumed and on_resume is not None:
         on_resume(state.counts())
 
@@ -162,10 +211,18 @@ async def run_job(
     if error is not None and nothing_done:
         writer.abort()
         state.close()
+        if isinstance(writer, LibraryWriter):
+            writer.catalogue.close()
         raise error
 
     artefact = writer.finalize(manifest, complete=complete)
     state.close()
+    if isinstance(writer, LibraryWriter):
+        writer.catalogue.close()
+    settled = None
+    if desk is not None:
+        settled = await settle(
+            *desk, hurry=lambda: downloader.hurried, busy=on_busy)
 
     return JobOutcome(
         result=result,
@@ -177,4 +234,5 @@ async def run_job(
         stopped_early=stopped_early,
         resumed=resumed,
         error=error,
+        settled=settled,
     )

@@ -175,10 +175,16 @@ class TileRecord:
 class Catalogue:
     """The index over a library tree."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self, root: Path, *, path: Path | None = None, waiting: Path | None = None
+    ) -> None:
         self.root = Path(root)
-        self.path = self.root / CATALOGUE_NAME
-        self.root.mkdir(parents=True, exist_ok=True)
+        #: The database itself, which while a job runs is a working copy on
+        #: this computer rather than the one in the library.
+        self.path = Path(path) if path else self.root / CATALOGUE_NAME
+        #: Tiles downloaded but not yet moved into the library.
+        self.waiting = Path(waiting) if waiting else None
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.path)
         self.db.row_factory = sqlite3.Row
         # A tile archive is written once and read many times, in long runs that
@@ -210,6 +216,14 @@ class Catalogue:
             self.db.execute(
                 "ALTER TABLE tiles ADD COLUMN conditional INTEGER NOT NULL DEFAULT 0"
             )
+
+    def locate(self, relpath: str) -> Path:
+        """The file holding a tile, wherever it has got to."""
+        if self.waiting is not None:
+            local = self.waiting / relpath
+            if local.is_file():
+                return local
+        return self.root / relpath
 
     # -- writing -----------------------------------------------------------
 
@@ -511,8 +525,12 @@ class LibraryWriter(TileWriter):
         plan: JobPlan,
         catalogue: Catalogue | None = None,
         snapshot_date: str | None = None,
+        delivery: Any = None,
     ) -> None:
         super().__init__(output, plan)
+        #: Set when working on this computer: files are written here and it
+        #: moves them to the library.
+        self.delivery = delivery
         # `output` is the library root, shared by every park and version.
         self.catalogue = catalogue or Catalogue(self.output)
         self.park = plan.park.park_id
@@ -527,8 +545,32 @@ class LibraryWriter(TileWriter):
         self.unchanged = 0
         self.unchanged_bytes = 0
 
+    @property
+    def congested(self) -> bool:
+        return self.delivery is not None and self.delivery.congested
+
+    def _put(self, relpath: str, data: bytes) -> None:
+        """Write a file into the library, by way of this computer if we can."""
+        base = self.delivery.workspace.spool if self.delivery else self.catalogue.root
+        path = base / relpath
+        if path.parent not in self._made:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._made.add(path.parent)
+        # Written via a temporary and renamed, so an interrupt can never leave
+        # a half-written JPEG that a later run treats as valid.
+        tmp = path.with_name(path.name + ".part")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+        if self.delivery:
+            self.delivery.add(relpath, len(data))
+
+    def commit(self) -> None:
+        self.catalogue.commit()
+        self._pending = 0
+
     def open(self) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
+        if self.delivery is None:
+            self.root.mkdir(parents=True, exist_ok=True)
         self.catalogue.begin_version(self.park, self.version, self.plan.version.label)
 
     def _relpath(self, z: int, x: int, y: int, mode: str, version: str) -> str:
@@ -554,16 +596,7 @@ class LibraryWriter(TileWriter):
             self.shared_bytes += len(data)
         else:
             relpath = self._relpath(z, x, y, mode, self.version)
-            path = self.catalogue.root / relpath
-            parent = path.parent
-            if parent not in self._made:
-                parent.mkdir(parents=True, exist_ok=True)
-                self._made.add(parent)
-            # Written via a temporary and renamed, so an interrupt can never
-            # leave a half-written JPEG that a later run treats as valid.
-            tmp = path.with_name(path.name + ".part")
-            tmp.write_bytes(data)
-            tmp.replace(path)
+            self._put(relpath, data)
             self.catalogue.record(TileRecord(
                 self.park, self.version, mode, z, x, y, digest, len(data),
                 self.version, relpath, etag,
@@ -611,6 +644,16 @@ class LibraryWriter(TileWriter):
             self._pending = 0
         return candidate["bytes"]
 
+    def held(self, mode: str) -> set[tuple[int, int, int]]:
+        """Every position of this version the catalogue has a tile for."""
+        return {
+            (row["z"], row["x"], row["y"])
+            for row in self.catalogue.db.execute(
+                "SELECT z, x, y FROM tiles WHERE park=? AND version=? AND mode=?",
+                (self.park, self.version, mode),
+            )
+        }
+
     def has_tile(self, z: int, x: int, y: int, mode: str) -> bool:
         return self.catalogue.has(self.park, self.version, mode, z, x, y)
 
@@ -618,7 +661,6 @@ class LibraryWriter(TileWriter):
         from .writers import dump_manifest
 
         self.catalogue.commit()
-        self.root.mkdir(parents=True, exist_ok=True)
         manifest = dict(manifest)
         manifest["library"] = {
             "root": str(self.catalogue.root),
@@ -627,7 +669,7 @@ class LibraryWriter(TileWriter):
             "tilesSharedWithEarlierVersions": self.shared,
             "bytesSavedBySharing": self.shared_bytes,
         }
-        (self.root / MANIFEST_NAME).write_bytes(dump_manifest(manifest))
+        self._put(f"{self.park}/{self.version}/{MANIFEST_NAME}", dump_manifest(manifest))
         self.catalogue.finish_version(self.park, self.version, manifest, complete)
         return self.root
 
@@ -707,6 +749,7 @@ def _is_ours(name: str) -> bool:
         name == MANIFEST_NAME
         or name.startswith(CATALOGUE_NAME)
         or STATE_SUFFIX in name
+        or name == ".park-tile-library"
     )
 
 
@@ -722,6 +765,7 @@ def audit_library(root: Path, catalogue: Catalogue | None = None) -> LibraryAudi
     audit = LibraryAudit(root=root)
     owned = catalogue is None
     catalogue = catalogue or Catalogue(root)
+    waiting = catalogue.waiting
     try:
         referenced = {
             row["relpath"]
@@ -754,7 +798,11 @@ def audit_library(root: Path, catalogue: Catalogue | None = None) -> LibraryAudi
                 audit.orphans.append(path)
                 audit.orphan_bytes += size
 
-    audit.missing = sorted(referenced - seen)
+    # One still waiting on this computer is late, not lost.
+    audit.missing = sorted(
+        relpath for relpath in referenced - seen
+        if waiting is None or not (waiting / relpath).is_file()
+    )
     return audit
 
 
@@ -775,15 +823,15 @@ def tidy_library(audit: LibraryAudit) -> int:
     return freed
 
 
-def compact_catalogue(root: Path) -> int:
+def compact_catalogue(root: Path, database: Path | None = None) -> int:
     """VACUUM the catalogue, returning the bytes it gave back.
 
     Deleting rows leaves the file the size it was; this is what hands the
     space back after a tidy-up or a dropped set of conditional records.
     """
-    path = Path(root) / CATALOGUE_NAME
+    path = Path(database) if database else Path(root) / CATALOGUE_NAME
     before = path.stat().st_size if path.is_file() else 0
-    catalogue = Catalogue(root)
+    catalogue = Catalogue(root, path=path)
     try:
         catalogue.db.commit()
         catalogue.db.execute("VACUUM")

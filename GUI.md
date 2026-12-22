@@ -284,6 +284,30 @@ becomes **Force stop**: press it again and the requests still in flight are
 abandoned rather than waited out. Nothing already downloaded is lost either
 way; the job stays resumable.
 
+**Where the work happens.** A library download works on this computer's own
+drive and keeps only results on the library's. The working copy of the
+catalogue, the resume record and tiles waiting to be moved live in
+`~/Library/Application Support/…/Working files` on a Mac (set
+`TILEARC_WORK_FOLDER` to put them elsewhere).
+
+- New tiles are moved to the library in the background while the download
+  carries on. A tile that has not changed is never written there at all.
+- The catalogue is copied here when a job starts, unless this computer already
+  has the current one, and copied back when it ends. This computer needs room
+  for it, at about 330 bytes per tile per version, plus 2 GB to spare. Without
+  that the job works directly on the library's drive, and says so.
+- If the library's drive sleeps, drops off or fills up, downloading continues
+  until 4 GB is waiting, then pauses until the drive is back.
+- If a job ends without everything reaching the library, **Save to library**
+  appears at the top of the window. The next download takes it along too.
+- Until a job ends, the library's own catalogue is the one from before it.
+  A very long run is worth stopping now and then: stopping saves, and the job
+  resumes.
+
+The hidden `.park-tile-library` file in the library's folder is how a drive is
+recognised when it comes back. Leave it there. Zip, folder and MBTiles exports
+are written directly, as before.
+
 **If a job stops dead.** After two minutes with no tile completing, the
 window says so rather than sitting there looking busy. Press Stop twice, and
 quit the app if that does nothing: everything downloaded is already on disk
